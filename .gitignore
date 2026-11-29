@@ -19,3 +19,15 @@ config.local.*
 
 # stray build logs
 *.log
+
+# Rust
+target/
+
+# AI tooling
+.claude/
+CLAUDE.md
+.cursor/
+
+# macOS junk
+.DS_Store
+._*
