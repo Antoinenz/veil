@@ -1,0 +1,83 @@
+# Client
+
+## Terminal UI
+
+`veil` (or `veil tui`) opens the interface: connection state, latency, open streams, live down/up graphs and a log.
+
+| Key | Action |
+|---|---|
+| `c` / Enter | connect / disconnect |
+| `s` | settings |
+| `q`, Ctrl-C | quit |
+
+Settings edits a single server (one WebSocket endpoint). Anything more elaborate (several endpoints, several hops) is configured in `client.toml`; the UI shows it and runs it.
+
+`veil client [--config F]` runs the same engine without the UI, for services.
+
+## `client.toml`
+
+Located at `~/.config/veil/client.toml` (`%APPDATA%\veil` on Windows), next to `client.key` (your private key). Both are created owner-only.
+
+Simple form, one server:
+
+```toml
+url = "wss://veil.example.com/"
+server_key = "<server public key, hex>"
+token = "<shared token>"
+listen = "127.0.0.1:1080"        # optional
+```
+
+## Endpoints and transports
+
+A server can be reached several ways. List them all; the client **races** them (a short stagger between starts), keeps the first that completes a veil handshake, and tries that one first next time. A blocked or slow transport quietly stops being preferred.
+
+```toml
+listen = "127.0.0.1:1080"
+
+[[hop]]
+key = "<server public key, hex>"
+token = "<shared token>"
+
+  [[hop.endpoint]]
+  transport = "ws"                       # WebSocket; the stealth transport
+  url = "wss://veil.example.com/"
+
+  [[hop.endpoint]]
+  transport = "ws"                       # a spare domain for when the first is blocked
+  url = "wss://veil2.example.org/"
+
+  [[hop.endpoint]]
+  transport = "tcp"                      # raw TCP: fastest, but looks like nothing in particular
+  addr = "203.0.113.5:8443"
+```
+
+| transport | use it when |
+|---|---|
+| `ws` | the network inspects traffic or you are behind a proxy; this is the one built to look like Chrome |
+| `tcp` | the network does not interfere; lowest overhead |
+
+Domain blocked? Add another endpoint with a different domain. Nothing else changes.
+
+## Multi-hop routes
+
+Several `[[hop]]` tables make a route: the first is the entry, the last is the exit. The client connects to hop 1, then reaches hop 2 *through* hop 1, and so on, with a separate end-to-end encrypted session for each hop.
+
+```toml
+[[hop]]                                   # entry
+key = "<A public key>"
+  [[hop.endpoint]]
+  transport = "ws"
+  url = "wss://a.example.com/"
+
+[[hop]]                                   # exit
+key = "<B public key>"
+  [[hop.endpoint]]
+  transport = "tcp"
+  addr = "198.51.100.7:8443"              # as reachable FROM hop A
+```
+
+What each server learns: the entry sees your address and that you are talking to B, nothing about your traffic. The exit sees your traffic's destinations, not your address. Endpoints of hop 2 and later are dialled by the previous server, so they are addresses reachable *from there* (private addresses work). The previous server must be allowed to dial them with its exit: use a `direct` exit on relay servers.
+
+## Using the proxy
+
+SOCKS5 at `127.0.0.1:1080`, TCP only. Use remote DNS (`--socks5-hostname`, "proxy DNS" in browsers).

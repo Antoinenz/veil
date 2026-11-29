@@ -1,0 +1,21 @@
+[Unit]
+Description=veil server
+Documentation=https://github.com/Antoinenz/veil
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/veil server --config /etc/veil/server.toml
+Restart=on-failure
+RestartSec=3
+DynamicUser=yes
+StateDirectory=veil
+ConfigurationDirectory=veil
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

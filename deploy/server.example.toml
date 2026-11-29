@@ -1,0 +1,14 @@
+# veil server. See docs/guide/server.md.
+key_file = "/var/lib/veil/server.key"
+token = "change-me"
+authorized_file = "/etc/veil/authorized"
+# default_exit = "webhost"   # which exit clients use unless their authorized line says otherwise
+
+[[listen]]
+transport = "ws"            # put Cloudflare Tunnel (or another TLS proxy) in front
+addr = "127.0.0.1:8080"
+
+# [exit.webhost]            # a web host that cannot run veil, reached over SSH
+# kind = "ssh"
+# destination = "user@webhost.example"
+# identity = "/etc/veil/webhost_key"

@@ -1,0 +1,14 @@
+# veil client: ~/.config/veil/client.toml. See docs/guide/client.md.
+listen = "127.0.0.1:1080"
+
+[[hop]]
+key = "<server public key, hex>"
+token = "change-me"
+
+  [[hop.endpoint]]
+  transport = "ws"
+  url = "wss://veil.example.com/"
+
+  # [[hop.endpoint]]
+  # transport = "tcp"
+  # addr = "203.0.113.5:8443"
