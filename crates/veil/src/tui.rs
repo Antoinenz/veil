@@ -46,6 +46,8 @@ struct App {
     tx_rate: u64,
     last_bytes: (u64, u64, Instant),
     quit: bool,
+    /// The system SOCKS proxy is pointed at us (macOS).
+    sys_proxy: bool,
 }
 
 fn fmt_bytes(n: u64) -> String {
@@ -126,6 +128,29 @@ impl App {
         };
     }
 
+    /// Point the system SOCKS proxy at us, or put it back.
+    async fn toggle_sys_proxy(&mut self) {
+        let Some(h) = &self.handle else { return };
+        let (host, port, log) = (
+            h.socks_addr.ip().to_string(),
+            h.socks_addr.port(),
+            h.log.clone(),
+        );
+        let want = !self.sys_proxy;
+        match tokio::task::spawn_blocking(move || crate::sysproxy::set(want, &host, port)).await {
+            Ok(Ok(services)) => {
+                self.sys_proxy = want;
+                log.push(format!(
+                    "system SOCKS proxy {} ({})",
+                    if want { "on" } else { "off" },
+                    services.join(", ")
+                ));
+            }
+            Ok(Err(e)) => log.push(format!("system proxy: {e}")),
+            Err(e) => log.push(format!("system proxy: {e}")),
+        }
+    }
+
     async fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         if mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
             self.quit = true;
@@ -135,6 +160,7 @@ impl App {
             Screen::Main => match code {
                 KeyCode::Char('q') => self.quit = true,
                 KeyCode::Char('s') => self.open_settings(),
+                KeyCode::Char('p') => self.toggle_sys_proxy().await,
                 KeyCode::Char('c') | KeyCode::Enter => match &self.handle {
                     Some(h) => h.set_enabled(!h.enabled()),
                     None => self.open_settings(),
@@ -198,7 +224,7 @@ impl App {
     fn draw(&self, f: &mut Frame) {
         let area = f.area();
         let [top, mid, log, foot] = Layout::vertical([
-            Constraint::Length(7),
+            Constraint::Length(8),
             Constraint::Length(6),
             Constraint::Min(4),
             Constraint::Length(1),
@@ -208,7 +234,7 @@ impl App {
         self.draw_graphs(f, mid);
         self.draw_log(f, log);
         let help = match &self.screen {
-            Screen::Main => " c connect/disconnect · s settings · q quit",
+            Screen::Main => " c connect/disconnect · p system proxy · s settings · q quit",
             Screen::Settings { editing: true, .. } => " typing · Enter/Esc done",
             Screen::Settings { .. } => " ↑↓ select · Enter edit · w save & reconnect · Esc back",
         };
@@ -289,6 +315,15 @@ impl App {
                         "socks5://{}  (set your apps or the system to use it)",
                         h.socks_addr
                     ),
+                ));
+                lines.push(kv(
+                    "system",
+                    if self.sys_proxy {
+                        "SOCKS proxy ON: apps that follow the system proxy use the tunnel".into()
+                    } else {
+                        "off (press p to route the whole system's proxy-aware apps through veil)"
+                            .into()
+                    },
                 ));
                 lines.push(kv(
                     "latency",
@@ -453,6 +488,7 @@ pub async fn run() -> Result<(), BoxError> {
         tx_rate: 0,
         last_bytes: (0, 0, Instant::now()),
         quit: false,
+        sys_proxy: false,
     };
     if have_cfg {
         app.restart(true).await;
@@ -463,6 +499,13 @@ pub async fn run() -> Result<(), BoxError> {
     let mut terminal = ratatui::init();
     let res = event_loop(&mut terminal, &mut app).await;
     ratatui::restore();
+    if app.sys_proxy {
+        // Never leave the system pointing at a proxy that is about to disappear.
+        if let Some(h) = &app.handle {
+            let _ =
+                crate::sysproxy::set(false, &h.socks_addr.ip().to_string(), h.socks_addr.port());
+        }
+    }
     res
 }
 

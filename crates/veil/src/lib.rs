@@ -15,6 +15,7 @@ pub mod link;
 pub mod mux;
 pub mod server;
 pub mod socks;
+pub mod sysproxy;
 pub mod transport;
 #[cfg(feature = "tui")]
 pub mod tui;

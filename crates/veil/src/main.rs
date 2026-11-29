@@ -18,6 +18,7 @@ const USAGE: &str = "veil: a VPN that uses whichever transport is fastest or ava
 usage:
   veil [tui]                          interactive client (settings and status)
   veil client [--config F]            headless client: local SOCKS5 proxy over the tunnel
+  veil sysproxy on|off [host:port]    macOS: switch the system SOCKS proxy (also `p` in the UI)
   veil server --config server.toml    listeners, exits, enrolled clients (see docs/guide/server.md)
   veil server --key-file F [--listen 127.0.0.1:8080] [--token T]
               [--authorized <client-pubkey-hex>]... [--authorized-file F]
@@ -33,6 +34,25 @@ async fn main() -> Result<(), BoxError> {
     match args.first().map(String::as_str) {
         #[cfg(feature = "tui")]
         None | Some("tui") => veil::tui::run().await?,
+        Some("sysproxy") => {
+            // veil sysproxy on|off [host:port]   (macOS) clear it with `off` if veil exited without doing so
+            let on = match args.get(1).map(String::as_str) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => return Err("usage: veil sysproxy on|off [127.0.0.1:1080]".into()),
+            };
+            let addr = args
+                .get(2)
+                .cloned()
+                .unwrap_or_else(|| "127.0.0.1:1080".into());
+            let (host, port) = addr.rsplit_once(':').ok_or("address must be host:port")?;
+            let done = veil::sysproxy::set(on, host, port.parse()?)?;
+            println!(
+                "system SOCKS proxy {} for: {}",
+                if on { "on" } else { "off" },
+                done.join(", ")
+            );
+        }
         Some("keygen") => {
             let kp = keys::load_or_create(&key_file).await?;
             println!("public key: {}", to_hex(&kp.public));

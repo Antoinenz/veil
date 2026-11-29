@@ -7,12 +7,17 @@
 | Key | Action |
 |---|---|
 | `c` / Enter | connect / disconnect |
+| `p` | point the system SOCKS proxy at veil (macOS) and back |
 | `s` | settings |
 | `q`, Ctrl-C | quit |
 
 Settings edits a single server (one WebSocket endpoint). Anything more elaborate (several endpoints, several hops) is configured in `client.toml`; the UI shows it and runs it.
 
 `veil client [--config F]` runs the same engine without the UI, for services.
+
+### System proxy (macOS)
+
+`p` switches the SOCKS proxy of every enabled network service to veil's local address, so apps that follow the system proxy (Safari, Chrome, most others) use the tunnel with no per-app setup. Press `p` again, or quit, to switch it off. If veil is killed while it is on, run `veil sysproxy off`. macOS may ask for your password the first time. It only switches the SOCKS proxy on and off; it does not remember a SOCKS proxy you had configured before. Windows and Linux: point apps at the SOCKS5 address instead.
 
 ## `client.toml`
 
