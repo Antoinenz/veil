@@ -23,14 +23,20 @@ use tokio::sync::mpsc;
 use veil_proto::{to_hex, Keypair};
 
 const HISTORY: usize = 120;
-const FIELDS: [&str; 4] = ["Server URL", "Server key", "Token", "Local SOCKS5"];
+const FIELDS: [&str; 5] = [
+    "Invite link",
+    "Server URL",
+    "Server key",
+    "Token",
+    "Local SOCKS5",
+];
 
 enum Screen {
     Main,
     Settings {
         sel: usize,
         editing: bool,
-        vals: [String; 4],
+        vals: [String; 5],
         note: Option<String>,
     },
 }
@@ -119,10 +125,11 @@ impl App {
 
     fn open_settings(&mut self) {
         let (url, key, token) = self.cfg.primary();
-        let vals = [url, key, token, self.cfg.listen.clone()];
+        let vals = [String::new(), url, key, token, self.cfg.listen.clone()];
         self.screen = Screen::Settings {
             sel: 0,
-            editing: false,
+            // First run: start typing straight into the invite field.
+            editing: self.cfg.hops.is_empty(),
             vals,
             note: None,
         };
@@ -161,6 +168,14 @@ impl App {
                 KeyCode::Char('q') => self.quit = true,
                 KeyCode::Char('s') => self.open_settings(),
                 KeyCode::Char('p') => self.toggle_sys_proxy().await,
+                KeyCode::Char('e') => {
+                    if let Some(h) = &self.handle {
+                        match h.next_exit() {
+                            Some(name) => h.log.push(format!("exit: {name}")),
+                            None => h.log.push("no exits known yet (connect first)"),
+                        }
+                    }
+                }
                 KeyCode::Char('c') | KeyCode::Enter => match &self.handle {
                     Some(h) => h.set_enabled(!h.enabled()),
                     None => self.open_settings(),
@@ -174,13 +189,22 @@ impl App {
                 note,
             } => {
                 if *editing {
+                    let mut save_now = false;
                     match code {
+                        // Pasting an invite and pressing Enter is the whole first-run setup.
+                        KeyCode::Enter if *sel == 0 && !vals[0].trim().is_empty() => {
+                            *editing = false;
+                            save_now = true;
+                        }
                         KeyCode::Enter | KeyCode::Esc => *editing = false,
                         KeyCode::Backspace => {
                             vals[*sel].pop();
                         }
                         KeyCode::Char(c) => vals[*sel].push(c),
                         _ => {}
+                    }
+                    if save_now {
+                        Box::pin(self.on_key(KeyCode::Char('w'), mods)).await;
                     }
                     return;
                 }
@@ -198,12 +222,31 @@ impl App {
                             );
                             return;
                         }
-                        let new = ClientConfig::simple(
-                            vals[0].trim(),
-                            vals[1].trim(),
-                            vals[2].trim(),
-                            vals[3].trim(),
-                        );
+                        // An invite link sets everything up; otherwise use the typed fields.
+                        let new = if vals[0].trim().is_empty() {
+                            let mut c = ClientConfig::simple(
+                                vals[1].trim(),
+                                vals[2].trim(),
+                                vals[3].trim(),
+                                vals[4].trim(),
+                            );
+                            c.exit = self.cfg.exit.clone();
+                            c.ca_file = self.cfg.ca_file.clone();
+                            c.hops[0].enroll = self.cfg.hops.first().and_then(|h| h.enroll.clone());
+                            c
+                        } else {
+                            match config::Invite::parse(&vals[0]) {
+                                Ok(inv) => {
+                                    let mut c = inv.into_config();
+                                    c.listen = vals[4].trim().to_owned();
+                                    c
+                                }
+                                Err(e) => {
+                                    *note = Some(e);
+                                    return;
+                                }
+                            }
+                        };
                         match new.validate().and_then(|_| {
                             new.save(&config::config_path()).map_err(|e| e.to_string())
                         }) {
@@ -224,7 +267,7 @@ impl App {
     fn draw(&self, f: &mut Frame) {
         let area = f.area();
         let [top, mid, log, foot] = Layout::vertical([
-            Constraint::Length(8),
+            Constraint::Length(9),
             Constraint::Length(6),
             Constraint::Min(4),
             Constraint::Length(1),
@@ -234,7 +277,9 @@ impl App {
         self.draw_graphs(f, mid);
         self.draw_log(f, log);
         let help = match &self.screen {
-            Screen::Main => " c connect/disconnect · p system proxy · s settings · q quit",
+            Screen::Main => {
+                " c connect/disconnect · e switch exit · p system proxy · s settings · q quit"
+            }
             Screen::Settings { editing: true, .. } => " typing · Enter/Esc done",
             Screen::Settings { .. } => " ↑↓ select · Enter edit · w save & reconnect · Esc back",
         };
@@ -315,6 +360,23 @@ impl App {
                         "socks5://{}  (set your apps or the system to use it)",
                         h.socks_addr
                     ),
+                ));
+                let exits = h.exits();
+                lines.push(kv(
+                    "exit",
+                    match (h.exit(), exits.len()) {
+                        (Some(cur), n) if n > 1 => format!(
+                            "{cur}   (e: switch; also {})",
+                            exits
+                                .iter()
+                                .filter(|x| **x != cur)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        (Some(cur), _) => cur,
+                        (None, _) => "-".into(),
+                    },
                 ));
                 lines.push(kv(
                     "system",
@@ -419,11 +481,11 @@ impl App {
         area: Rect,
         sel: usize,
         editing: bool,
-        vals: &[String; 4],
+        vals: &[String; 5],
         note: Option<&str>,
     ) {
         let w = area.width.min(90);
-        let h = 14.min(area.height);
+        let h = 16.min(area.height);
         let rect = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h) / 2,
@@ -434,7 +496,7 @@ impl App {
         let mut lines = vec![Line::raw("")];
         for (i, label) in FIELDS.iter().enumerate() {
             let mut v = vals[i].clone();
-            if i == 2 && !editing && !v.is_empty() {
+            if i == 3 && !editing && !v.is_empty() {
                 v = format!(
                     "{}{}",
                     &v[..v.len().min(2)],
@@ -457,7 +519,7 @@ impl App {
         }
         lines.push(Line::raw(""));
         lines.push(Line::from(vec![Span::styled(
-            "  Your public key (give to the server admin for --authorized):",
+            "  This device's key (an invite enrols it automatically; or add it to the server's `authorized`):",
             Style::new().dark_gray(),
         )]));
         lines.push(Line::styled(
