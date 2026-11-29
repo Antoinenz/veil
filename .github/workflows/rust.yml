@@ -29,7 +29,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: macos-14 # Apple silicon
+          - os: macos-latest # Apple silicon
             name: veil-macos-arm64
             bin: veil
           - os: ubuntu-latest
