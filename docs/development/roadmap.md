@@ -13,12 +13,13 @@ Rust only. The earlier Go implementation (M0 to M7: UDP/TCP/TLS/WSS transports, 
 - Terminal UI client
 - Stealth harness (JA3/JA4, header order) and a **Chrome 149 TLS and header profile** for the first hop (`chrome` feature): 20/20 against real Chrome, see [stealth](stealth.md)
 - `wss` listener with your own certificate
+- Frame padding into size buckets (hides the tiny control frames)
 - CI builds for macOS, Linux (static), Windows
 
 ## Next, in order
 
 1. **Cloudflare Tunnel** end to end: docs, compose file, measurements; check Cloudflare does not challenge the client; automatic certificates for `wss`.
-2. **Stealth, next level**: nDPI/Zeek/Suricata over harness captures, scripted active probes, more Chrome versions and a routine to update the profile, **traffic shaping** (padding, jitter, rotation), real-site decoy.
+2. **Stealth, next level**: nDPI/Zeek/Suricata over harness captures, scripted active probes, more Chrome versions and a routine to update the profile, **traffic shaping** (timing jitter, burst shaping, rotation; size padding is done), real-site decoy.
 3. **Deploy to LXC 118** with the rossi.nz SSH exit.
 4. **Whole-device mode (TUN)**: Linux first, then macOS and Windows (Wintun); a user-space TCP/IP stack turns packets into streams; DNS handling; kill switch; split tunnelling.
 5. **UDP**: datagram frames; SOCKS5 UDP ASSOCIATE; then a QUIC/HTTP3 carrier (Chrome QUIC fingerprint) and a UDP carrier, with the replay window they need.

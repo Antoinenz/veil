@@ -12,7 +12,7 @@ On the WebSocket transport, an observer (ISP, firewall, DPI box) and an active p
 | TLS ClientHello | cipher suites, extensions, order, GREASE, ALPN, groups, signature algorithms: the JA3/JA4 fingerprint | BoringSSL (Chrome's TLS library) with a Chrome profile, WebSocket-specific (ALPN `http/1.1`, no ALPS) | **matches Chrome 149** (JA4 identical) with the `chrome` feature; plain builds use rustls and do not |
 | TLS server side | certificate, SNI | a real certificate for a real domain (Cloudflare provides it, or `wss` listener with your own) | works |
 | HTTP upgrade | header set and order, `User-Agent`, `Origin` | the header set and order Chrome sends for a WebSocket upgrade | matches, except two labelled gaps below |
-| Traffic shape | packet sizes and timing, a long-lived connection, nested TLS handshake patterns | padding, jitter, size classes, connection rotation | **not done** |
+| Traffic shape | packet sizes and timing, a long-lived connection, nested TLS handshake patterns | size buckets (done), jitter and burst shaping, connection rotation (not done) | **partly**: frames are padded into size buckets, so tiny control frames no longer stand out; timing is untouched |
 | Active probing | what the server answers to a plain request | the decoy page for anything that is not a valid upgrade, on `ws` and `wss`; proxy to a real site instead of a static page | decoy done; real-site proxy not done |
 
 Only the **outermost** connection is visible. In a multi-hop route the inner hops run inside the first hop's encrypted session and need no browser fingerprint, so only the first hop uses the Chrome profile.
@@ -59,7 +59,7 @@ Caveats, so the number is not over-read:
 - Plain builds (no `chrome` feature) use rustls: a non-Chrome ClientHello. **Use the release artifacts, which are built with `chrome`, for anything that needs stealth.**
 - The `tcp` transport has no camouflage at all.
 - The decoy page is a fixed string.
-- A long-lived connection of MTU-sized binary frames with no padding.
+- Timing: nothing shapes when frames are sent, and a long-lived connection of binary frames is not what page browsing looks like.
 - Nested TLS handshake patterns inside the tunnel are detectable by research classifiers (Xue et al., USENIX Security 2024); padding and shaping are the mitigation and are not done.
 
 Do not rely on veil for stealth on a hostile network until traffic shaping exists and the harness has been run against more Chrome versions and real networks.

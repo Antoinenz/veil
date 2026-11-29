@@ -22,6 +22,10 @@ Each transport message is one Noise message (at most 65535 bytes including the 1
 | `ws` | one Noise message per binary WebSocket message; optional `x-veil-auth` header on the upgrade |
 | `tcp` | 2-byte big-endian length, then the Noise message |
 
+## Padding (inside the Noise plaintext)
+
+Each mux frame is wrapped before encryption as `len u16 BE | frame | zero padding` and rounded up to a bucket: 128, 192, 256, 384, 512, 768 or 1024 bytes for anything that fits, otherwise the next multiple of 64. The receiver reads `len` and ignores the rest. Without this, window updates, pings and stream opens appear on the wire as distinctive 25 to 60 byte messages. The padding is encrypted, so it hides sizes at the cost of bandwidth (about 1% on bulk transfers). It is a fixed policy for now; timing and burst shaping are not done.
+
 ## Mux frames (inside the Noise plaintext)
 
 `kind u8 | stream id u32 BE | payload`
@@ -41,4 +45,4 @@ Stream ids are chosen by the client. At most 1024 streams per session. Initial w
 
 ## Planned
 
-Padding in the Noise plaintext (a length field plus filler) to hide frame sizes, datagram frames for UDP, rekeying, an optional post-quantum hybrid. See [roadmap](roadmap.md).
+Timing jitter and burst shaping, datagram frames for UDP, rekeying, an optional post-quantum hybrid. See [roadmap](roadmap.md).
