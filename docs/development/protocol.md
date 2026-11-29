@@ -19,7 +19,7 @@ Each transport message is one Noise message (at most 65535 bytes including the 1
 
 | transport | framing |
 |---|---|
-| `ws` | one Noise message per binary WebSocket message; optional `x-veil-auth` header on the upgrade |
+| `ws` | one Noise message per binary WebSocket message; optional `x-veil-auth` (shared token) and `x-veil-enroll` (one-time invite code) headers on the upgrade |
 | `tcp` | 2-byte big-endian length, then the Noise message |
 
 ## Padding (inside the Noise plaintext)
@@ -32,14 +32,15 @@ Each mux frame is wrapped before encryption as `len u16 BE | frame | zero paddin
 
 | kind | name | payload |
 |---|---|---|
-| 1 | OPEN | target: `atyp` (1 IPv4, 3 domain, 4 IPv6) + address + port (SOCKS5 encoding) |
-| 2 | OPENED | status byte: 0 ok, 1 general, 2 refused, 3 unreachable, 4 timeout, 5 unsupported |
+| 1 | OPEN | target: `atyp` (1 IPv4, 3 domain, 4 IPv6) + address + port (SOCKS5 encoding), then optionally `len u8 | exit name` |
+| 2 | OPENED | status byte: 0 ok, 1 general, 2 refused, 3 unreachable, 4 timeout, 5 unsupported, 6 disconnected, 7 forbidden (exit or destination not allowed) |
 | 3 | DATA | up to 16 KiB of stream bytes |
 | 4 | WINDOW | u32: bytes of receive credit returned |
 | 5 | FIN | none: sender finished (half-close) |
 | 6 | RST | none: abort the stream |
 | 7 | PING | u64 timestamp (microseconds) |
 | 8 | PONG | echoes the PING payload |
+| 9 | EXITS | server to client, stream 0: `count u8`, then `len u8 | name` each; the exits this device may use, default first |
 
 Stream ids are chosen by the client. At most 1024 streams per session. Initial window 256 KiB per direction; a DATA frame that exceeds the window resets the stream.
 

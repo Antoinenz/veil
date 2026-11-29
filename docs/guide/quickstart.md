@@ -1,47 +1,63 @@
 # Quick start
 
-veil gives you a local **SOCKS5 proxy**. Whatever connects to it travels over one encrypted session to your server, which connects out on your behalf. No root, no TUN device.
+veil gives each device a local **SOCKS5 proxy**. Whatever uses it travels over one encrypted session to your server, which connects out through the **exit** you choose: your home connection, your home LAN, a web host, another server. All through one domain.
 
 ```
-app --SOCKS5--> veil client ==== encrypted session over a transport ====> veil server --> internet
+app --SOCKS5--> veil (your device) ==== encrypted, looks like Chrome ====> vpn.example.com ──┬─ exit "internet"  (this server's own connection)
+                                                                                              ├─ exit "home-lan"  (same, allowed to reach the LAN)
+                                                                                              ├─ exit "webhost"   (a web host, over SSH)
+                                                                                              └─ exit "vps"       (another veil server)
 ```
 
-## 1. Server
+## 1. Set up the server (once)
+
+On the machine that will run it (a home server, a VPS):
 
 ```sh
-veil keygen --key-file /etc/veil/server.key       # prints the server's public key
-touch /etc/veil/authorized                        # enrolled clients go here, one per line
-veil server --key-file /etc/veil/server.key \
-            --listen 127.0.0.1:8080 \
-            --token "$(openssl rand -hex 16)" \
-            --authorized-file /etc/veil/authorized
+veil server init --domain vpn.example.com
+veil server run
 ```
 
-The server prints its public key; the client pins it. For real use put it behind TLS (Cloudflare Tunnel, see the [server guide](server.md)) and use a config file instead of flags.
+`init` makes the keys, a config with a random token, and the empty device list, in `/etc/veil` (or `~/.config/veil-server`), and prints what to do next. Then make the domain reach the server. With **Cloudflare Tunnel** (no open ports needed, works behind CGNAT): add a public hostname `vpn.example.com` pointing at `http://127.0.0.1:8080`. See [Server](server.md) for running it as a service, your own TLS certificate, and adding exits.
 
-## 2. Client
+## 2. Add a device
+
+On the server:
 
 ```sh
+veil server invite --name my-laptop
+```
+
+It prints one line starting `veil1:`. On the device (install `veil` first, see the [README](../../README.md)):
+
+```sh
+veil add 'veil1:...'     # or run `veil` and paste it into the first screen
 veil
 ```
 
-First run opens **Settings**: enter the server URL (`ws://host:8080/` or `wss://your.domain/`), the server's public key and the token, press `w`. The screen also shows *your* public key. Add it to the server's `authorized` file (no restart needed):
-
-```sh
-echo "<your public key>  # laptop" >> /etc/veil/authorized
-```
-
-Press `c` to connect. You should see **connected**, a latency figure and the live graphs.
+The invite is one use and expires in 24 hours. The device enrols itself on first connect; nothing to copy between machines, no keys to paste.
 
 ## 3. Use it
 
+The UI shows **connected**, the **exit** in use, latency and live graphs.
+
+| Key | |
+|---|---|
+| `e` | switch exit (instant, no reconnect) |
+| `p` | point the whole system's proxy at veil (macOS) |
+| `c` | connect / disconnect |
+
 ```sh
-curl --socks5-hostname 127.0.0.1:1080 https://example.com
+curl --socks5-hostname 127.0.0.1:1080 https://ifconfig.me                  # through your current exit
+curl --proxy socks5h://webhost@127.0.0.1:1080 https://ifconfig.me          # this one connection through exit "webhost"
 ```
 
-Use `--socks5-hostname` (remote DNS) so names are resolved by the server, not locally. On macOS: System Settings, Network, Details, Proxies, SOCKS proxy `127.0.0.1:1080`.
+Use `socks5h` / `--socks5-hostname` (remote DNS) so names are resolved by the exit, not locally. A SOCKS username names the exit for that connection, so different apps can use different exits at once.
 
-## Next
-- Hide in web traffic and survive CGNAT: [Cloudflare Tunnel](server.md#behind-cgnat-cloudflare-tunnel).
-- Exit through a web host that can't run veil: [SSH exit](server.md#exits).
-- Several servers in a row: [multi-hop](client.md#multi-hop-routes).
+## Check it
+
+```sh
+veil server check       # connects through every exit and shows where traffic leaves from
+veil server clients     # enrolled devices
+veil server revoke my-laptop
+```

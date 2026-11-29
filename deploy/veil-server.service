@@ -1,20 +1,18 @@
+# Generate one for your paths with:  veil server service --config /etc/veil/server.toml
+# Create the user once:  sudo useradd --system --home-dir /etc/veil --shell /usr/sbin/nologin veil
+#                        sudo chown -R veil: /etc/veil
 [Unit]
 Description=veil server
-Documentation=https://github.com/Antoinenz/veil
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
-ExecStart=/usr/local/bin/veil server --config /etc/veil/server.toml
+User=veil
+ExecStart=/usr/local/bin/veil server run --config /etc/veil/server.toml
 Restart=on-failure
 RestartSec=3
-DynamicUser=yes
-StateDirectory=veil
-ConfigurationDirectory=veil
 NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
+ProtectSystem=full
 PrivateTmp=yes
 
 [Install]

@@ -7,6 +7,7 @@
 | Key | Action |
 |---|---|
 | `c` / Enter | connect / disconnect |
+| `e` | switch exit (instant; the server tells the device which exits it may use) |
 | `p` | point the system SOCKS proxy at veil (macOS) and back |
 | `s` | settings |
 | `q`, Ctrl-C | quit |
@@ -15,9 +16,19 @@ Settings edits a single server (one WebSocket endpoint). Anything more elaborate
 
 `veil client [--config F]` runs the same engine without the UI, for services.
 
+## Setting up: `veil add`
+
+`veil add 'veil1:...'` (or paste the link into the first screen of the UI and press Enter) configures this device from a server's invite and enrols it on the first connect.
+
 ### System proxy (macOS)
 
 `p` switches the SOCKS proxy of every enabled network service to veil's local address, so apps that follow the system proxy (Safari, Chrome, most others) use the tunnel with no per-app setup. Press `p` again, or quit, to switch it off. If veil is killed while it is on, run `veil sysproxy off`. macOS may ask for your password the first time. It only switches the SOCKS proxy on and off; it does not remember a SOCKS proxy you had configured before. Windows and Linux: point apps at the SOCKS5 address instead.
+
+## Choosing the exit
+
+A server can offer several exits (home internet, home LAN, a web host, another server). The UI shows the one in use; `e` switches to the next, with no reconnect. Set the starting one in `client.toml` with `exit = "webhost"`.
+
+Any app can also choose per connection through the SOCKS username: `socks5h://webhost@127.0.0.1:1080`. The password is ignored. An exit the server does not offer this device is refused, never replaced by another.
 
 ## `client.toml`
 
@@ -29,6 +40,7 @@ Simple form, one server:
 url = "wss://veil.example.com/"
 server_key = "<server public key, hex>"
 token = "<shared token>"
+exit = "internet"                # optional: starting exit
 listen = "127.0.0.1:1080"        # optional
 ```
 
@@ -87,7 +99,7 @@ key = "<B public key>"
   addr = "198.51.100.7:8443"              # as reachable FROM hop A
 ```
 
-What each server learns: the entry sees your address and that you are talking to B, nothing about your traffic. The exit sees your traffic's destinations, not your address. Endpoints of hop 2 and later are dialled by the previous server, so they are addresses reachable *from there* (private addresses work). The previous server must be allowed to dial them with its exit: use a `direct` exit on relay servers.
+What each server learns: the entry sees your address and that you are talking to B, nothing about your traffic. The exit sees your traffic's destinations, not your address. Endpoints of hop 2 and later are dialled by the previous server, so they are addresses reachable *from there* (private addresses work). The previous server dials them through one of its exits: name it with `exit = "internet"` on the hop (an exit that connects directly), otherwise the server's default is used.
 
 ## Using the proxy
 

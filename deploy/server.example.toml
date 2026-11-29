@@ -1,14 +1,31 @@
-# veil server. See docs/guide/server.md.
-key_file = "/var/lib/veil/server.key"
+# Example only: `veil server init --domain vpn.example.com` writes a complete, working
+# server.toml with a random token. See docs/guide/server.md.
+name = "vpn.example.com"
+public_url = "wss://vpn.example.com/"
 token = "change-me"
-authorized_file = "/etc/veil/authorized"
-# default_exit = "webhost"   # which exit clients use unless their authorized line says otherwise
+default_exit = "internet"
+key_file = "server.key"
+authorized_file = "authorized"
+invites_file = "invites"
 
 [[listen]]
 transport = "ws"            # put Cloudflare Tunnel (or another TLS proxy) in front
 addr = "127.0.0.1:8080"
 
-# [exit.webhost]            # a web host that cannot run veil, reached over SSH
+[exit.internet]
+kind = "direct"
+
+# [exit.home-lan]           # same machine, may reach private addresses
+# kind = "direct"
+# allow_lan = true
+
+# [exit.webhost]            # a web host that cannot run veil, over SSH
 # kind = "ssh"
 # destination = "user@webhost.example"
-# identity = "/etc/veil/webhost_key"
+# identity = "webhost_key"
+
+# [exit.vps]                # another veil server
+# kind = "veil"
+# url = "wss://vps.example.com/"
+# key = "<its public key>"
+# enroll = "<one-time code from `veil server invite` there>"

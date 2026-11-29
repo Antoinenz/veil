@@ -9,7 +9,9 @@ Rust only. The earlier Go implementation (M0 to M7: UDP/TCP/TLS/WSS transports, 
 - Transports: WebSocket, raw TCP; endpoint racing with memory
 - Multi-hop routes with per-hop end-to-end sessions
 - Exits: direct, SOCKS5, SSH (`ssh -D`); per-client exits
-- Server config file, multiple listeners, decoy page, token gate, hot-reloaded enrolment
+- Server setup: `init`, `run`, `invite`, `clients`, `revoke`, `check`, `service`; one-time invites; devices enrol themselves; live revocation
+- One domain, many exits chosen by the client per connection (direct, home LAN, SOCKS, SSH web host, another veil server); per-device exit lists; exit policy that keeps clients off the server's own network
+- Server config file, multiple listeners, decoy page, token gate
 - Terminal UI client
 - Stealth harness (JA3/JA4, header order) and a **Chrome 149 TLS and header profile** for the first hop (`chrome` feature): 20/20 against real Chrome, see [stealth](stealth.md)
 - `wss` listener with your own certificate

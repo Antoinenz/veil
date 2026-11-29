@@ -2,7 +2,7 @@
 
 ## Guides
 - [Quick start](guide/quickstart.md): a working tunnel in five minutes.
-- [Server](guide/server.md): `server.toml`, listeners, exits (including the SSH web-host exit), per-client exits, Cloudflare Tunnel, systemd.
+- [Server](guide/server.md): setup, devices and invites, exits (home, home LAN, web host over SSH, another veil server), Cloudflare Tunnel, systemd.
 - [Client](guide/client.md): the terminal UI, `client.toml`, endpoints and transports, multi-hop routes.
 
 ## Development

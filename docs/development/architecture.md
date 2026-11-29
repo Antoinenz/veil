@@ -49,11 +49,20 @@ Each hop has one or more endpoints (transport + address). `connect_hop` starts t
 
 ## Exits
 
-Streams are dialled by the server through an **exit**, chosen per enrolled client:
+Streams are dialled by the server through an **exit**. A server (one domain) offers any number of named exits:
 
-- `direct`: connect from the server.
+- `direct`: connect from the server (its own internet connection; with `allow_lan`, also its LAN).
 - `socks`: via an existing SOCKS5 proxy.
-- `ssh`: a supervised `ssh -D` to a host that cannot run veil. The supervisor picks a free loopback port, waits until it accepts connections, restarts with backoff when ssh exits, and relies on `ServerAliveInterval` to notice half-dead links. A native SSH client (pure Rust) may replace the external `ssh` later so that it also works where no `ssh` binary exists.
+- `ssh`: a supervised `ssh -D` to a host that cannot run veil. It picks a free loopback port, waits until it accepts connections, restarts with backoff when ssh exits, and relies on `ServerAliveInterval` for half-dead links.
+- `veil`: another veil server. The server runs a client session to it (`client::keep_route`, the same supervisor the UI uses) and opens streams on that session's mux, so an exit can be a VPS, and exits can chain.
+
+**The client chooses, per stream.** The OPEN frame carries an optional exit name. The server announces, right after the handshake, the exits this device may use (frame `EXITS`, default first), so the UI can list and switch them instantly. A device asking for an exit it may not use gets `Forbidden`; there is no fallback to the default. The local SOCKS proxy takes the exit from the SOCKS username when present, else from the current selection.
+
+**Policy.** Every exit has a `Policy`: loopback, link-local (cloud metadata) and multicast are always refused, private LAN ranges unless `allow_lan`. For `direct` exits the name is resolved on the server and each address checked before connecting, so a hostname cannot point past the policy. For exits where the far side resolves names, only literal addresses and `localhost` can be checked.
+
+**Authorization.** `authorized` lists, per device, the exits it may use (default: all). Sessions are re-checked against the file every 15 s, so revocation cuts a live session.
+
+**Enrolment.** `veil server invite` writes a one-time code to `invites`. A device presents it in the `x-veil-enroll` header of its first WebSocket upgrade; after the Noise handshake the server consumes the code and appends the device's key to `authorized`. An unknown key without a valid code is dropped silently, as before. The invite string (`veil1:` + base64url JSON: url, server key, token, code) is what the client imports.
 
 ## Flow control and keepalive
 

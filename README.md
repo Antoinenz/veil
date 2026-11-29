@@ -11,7 +11,7 @@ veil is built for networks that try to stop VPNs. Its most important transport i
 - **Transport-agnostic.** One encrypted session protocol (Noise) carried over any transport: WebSocket today, raw TCP today, QUIC and UDP planned. The client races the options and keeps the fastest that works.
 - **Looks like Chrome.** The WebSocket transport sends the same TLS ClientHello (JA4 identical) and WebSocket headers as Chrome 149, measured against a real Chrome with a test harness in this repo. Traffic shape is not hidden yet, and the claim is only as good as the measurement: see [stealth](docs/development/stealth.md) for exactly what is done and what is not.
 - **Multi-hop.** Route through several servers before the exit. Each hop has its own end-to-end session, so a middle server only relays ciphertext and sees neither who you are talking to nor your traffic.
-- **Exit from a web host that can't run veil.** A server can send its traffic out through a shared web host using nothing but SSH (`ssh -D`), so sites see the web host's address. A machine that can run veil can still do its own thing: each enrolled device can have its own exit.
+- **One domain, many exits.** A single server offers several ways out and you pick one per connection from the client: the server's own internet connection, its home LAN, a **web host that can't run veil** (just SSH, `ssh -D`), or **another veil server** (a VPS). Sites see the exit's address; the domain you connect to never changes. Devices can be limited to some exits.
 - **Works behind CGNAT.** The server only makes outbound connections for you, so it can sit behind Cloudflare Tunnel with no port forwarding.
 - **Small.** One static Rust binary (client with terminal UI about 2 MB, server-only about 1.4 MB), a few MB of RAM.
 
@@ -28,20 +28,22 @@ cargo build --release --no-default-features --features tls   # server only
 ## Quick start
 
 ```sh
-# server
-veil keygen --key-file server.key                 # prints the server public key
-veil server --key-file server.key --listen 0.0.0.0:8080 --token SECRET --authorized-file authorized
+# on the server (once)
+veil server init --domain vpn.example.com
+veil server run
+veil server invite --name my-laptop        # prints a one-line invite
 
-# client (terminal UI): enter the URL, server key and token; add your public key to `authorized`
-veil
-curl --socks5-hostname 127.0.0.1:1080 https://example.com
+# on a device
+veil add 'veil1:...'
+veil                                       # connect; `e` switches exit, `p` sets the system proxy (macOS)
+curl --socks5-hostname 127.0.0.1:1080 https://ifconfig.me
 ```
 
 Full walkthroughs: [quick start](docs/guide/quickstart.md), [server](docs/guide/server.md), [client](docs/guide/client.md).
 
 ## Status
 
-Early. Working: encrypted multiplexed tunnel, WebSocket (plain or TLS) and TCP transports with fallback, multi-hop routes, SSH/SOCKS/direct exits, per-client exits, terminal UI, decoy page, Chrome 149 TLS and header fingerprint. Not yet: traffic shaping, QUIC/UDP, whole-device (TUN) mode, mobile. The protocol is unaudited. See the [roadmap](docs/development/roadmap.md).
+Early. Working: encrypted multiplexed tunnel, WebSocket (plain or TLS) and TCP transports with fallback, multi-hop routes, exits (direct, home LAN, SOCKS, SSH web host, another veil server) chosen per connection, one-line invites, live revocation, terminal UI, decoy page, Chrome 149 TLS and header fingerprint. Not yet: traffic shaping, QUIC/UDP, whole-device (TUN) mode, mobile. The protocol is unaudited. See the [roadmap](docs/development/roadmap.md).
 
 ## Docs
 

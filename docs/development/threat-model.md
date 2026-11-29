@@ -18,6 +18,13 @@
 | A single malicious relay hop | per-hop end-to-end sessions: it relays ciphertext only |
 | Blocking by domain | several endpoints per hop, cheap to add |
 
+## Exits and enrolment
+
+- A device that is enrolled can use the server to connect out. Exits therefore refuse the server's own network by default (loopback, link-local/metadata, private ranges) so a stolen device key cannot be used to attack services next to the server; `allow_lan` and `allow_loopback` are deliberate, per-exit choices.
+- Devices can be limited to some exits; a refused exit is an error, never a fallback.
+- Invites are random 128-bit codes, one use, expiring (24 h by default); a spent or expired code gets the same silent drop as an unknown key. An invite also contains the shared token and the server key, so treat it like a password until used.
+- Revoking removes the key from `authorized`; live sessions are re-checked every 15 s.
+
 ## Out of scope
 
 - A global passive adversary correlating traffic across the whole internet (a few hops are not Tor).

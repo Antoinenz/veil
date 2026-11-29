@@ -1,5 +1,7 @@
-# veil client: ~/.config/veil/client.toml. See docs/guide/client.md.
+# veil client: ~/.config/veil/client.toml. Normally written by `veil add <invite>`.
+# See docs/guide/client.md.
 listen = "127.0.0.1:1080"
+exit = "internet"            # optional: which of the server's exits to start with
 
 [[hop]]
 key = "<server public key, hex>"
@@ -7,7 +9,7 @@ token = "change-me"
 
   [[hop.endpoint]]
   transport = "ws"
-  url = "wss://veil.example.com/"
+  url = "wss://vpn.example.com/"
 
   # [[hop.endpoint]]
   # transport = "tcp"
