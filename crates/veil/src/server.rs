@@ -93,8 +93,47 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Peek at the request head without consuming it. Anything that is not a
+/// WebSocket upgrade (a browser, a scanner, a health check) gets the decoy page
+/// rather than a dropped connection, which would be a tell.
+async fn is_upgrade(stream: &TcpStream) -> bool {
+    let mut buf = [0u8; 8192];
+    let peek = async {
+        loop {
+            let n = stream.peek(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") || n == buf.len() {
+                return Some(n);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let Ok(Some(n)) = tokio::time::timeout(Duration::from_secs(10), peek).await else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+    head.starts_with("get ") && head.contains("\nupgrade: websocket")
+}
+
+async fn send_decoy(mut stream: TcpStream) {
+    use tokio::io::AsyncWriteExt;
+    let body = "<!doctype html><title>Welcome</title><h1>It works.</h1>";
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
 async fn handle(stream: TcpStream, cfg: Arc<Config>) -> Result<(), BoxError> {
     stream.set_nodelay(true)?;
+    if !is_upgrade(&stream).await {
+        send_decoy(stream).await;
+        return Ok(());
+    }
     let token = cfg.token.clone();
     #[allow(clippy::result_large_err)] // signature fixed by tungstenite
     let gate = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {

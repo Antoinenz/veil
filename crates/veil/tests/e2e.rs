@@ -255,3 +255,21 @@ async fn authorized_file_is_reread_per_connection() {
         .is_ok());
     let _ = std::fs::remove_file(path);
 }
+
+#[tokio::test]
+async fn plain_http_gets_decoy_page() {
+    let rig = start_server("sekret", None).await;
+    let addr = rig
+        .ws_url
+        .trim_start_matches("ws://")
+        .trim_end_matches('/')
+        .to_string();
+    let mut s = TcpStream::connect(&addr).await.unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nhost: example.com\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert!(resp.contains("It works."));
+}
