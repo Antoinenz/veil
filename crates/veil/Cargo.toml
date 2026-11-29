@@ -13,9 +13,11 @@ tls = ["tokio-tungstenite/rustls-tls-webpki-roots"]
 
 [dependencies]
 veil-proto = { path = "../veil-proto" }
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "macros", "time", "sync", "fs", "io-util", "signal"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "macros", "time", "sync", "fs", "io-util", "signal", "process"] }
 tokio-tungstenite = "0.26"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+bytes = "1"
+tokio-util = { version = "0.7", default-features = false, features = ["codec"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 ratatui = { version = "0.30", optional = true }

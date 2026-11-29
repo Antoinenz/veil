@@ -1,0 +1,122 @@
+//! Endpoint selection: race the ways of reaching a server and keep the first
+//! that completes a veil handshake ("Happy Eyeballs"). The winner is remembered
+//! and tried first next time, so reconnects are instant and a blocked transport
+//! quietly stops being preferred.
+
+use super::{client_handshake, tcp, ws, Carrier, Underlay};
+use crate::{
+    config::{Endpoint, Hop, TransportKind},
+    BoxError,
+};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::task::JoinSet;
+use veil_proto::{key_from_hex, Keypair, Session};
+
+/// Delay between starting successive candidates.
+const STAGGER: Duration = Duration::from_millis(250);
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Which endpoint last worked for each hop (by index).
+#[derive(Clone, Default)]
+pub struct Memory(Arc<Mutex<HashMap<usize, usize>>>);
+
+impl Memory {
+    fn preferred(&self, hop: usize) -> Option<usize> {
+        self.0.lock().unwrap().get(&hop).copied()
+    }
+    fn remember(&self, hop: usize, endpoint: usize) {
+        self.0.lock().unwrap().insert(hop, endpoint);
+    }
+}
+
+pub struct Connected {
+    pub carrier: Carrier,
+    pub session: Session,
+    /// Index of the endpoint that won.
+    pub endpoint: usize,
+}
+
+async fn attempt(
+    ep: Endpoint,
+    token: String,
+    underlay: Underlay,
+    me: Keypair,
+    server_key: [u8; 32],
+) -> Result<(Carrier, Session), BoxError> {
+    let work = async {
+        let mut carrier = match ep.transport {
+            TransportKind::Ws => {
+                let url = ep.url.as_deref().ok_or("ws endpoint needs a url")?;
+                ws::dial(
+                    url,
+                    &token,
+                    |h, p| async move { underlay.connect(&h, p).await },
+                )
+                .await?
+            }
+            TransportKind::Tcp => {
+                let addr = ep.addr.as_deref().ok_or("tcp endpoint needs an addr")?;
+                let (host, port) = addr.rsplit_once(':').ok_or("tcp addr must be host:port")?;
+                let stream = underlay
+                    .connect(host.trim_matches(['[', ']']), port.parse()?)
+                    .await?;
+                tcp::carrier(stream)
+            }
+        };
+        let session = client_handshake(&mut carrier, &me, &server_key).await?;
+        Ok::<_, BoxError>((carrier, session))
+    };
+    tokio::time::timeout(ATTEMPT_TIMEOUT, work)
+        .await
+        .map_err(|_| "timed out")?
+}
+
+/// Reach `hop` (the `hop_idx`-th in the route) from `underlay`.
+pub async fn connect_hop(
+    hop: &Hop,
+    hop_idx: usize,
+    underlay: &Underlay,
+    me: &Keypair,
+    memory: &Memory,
+) -> Result<Connected, BoxError> {
+    let server_key = key_from_hex(&hop.key)?;
+    let mut order: Vec<usize> = (0..hop.endpoint.len()).collect();
+    if let Some(p) = memory.preferred(hop_idx).filter(|p| *p < order.len()) {
+        order.retain(|i| *i != p);
+        order.insert(0, p);
+    }
+    let mut set = JoinSet::new();
+    for (rank, idx) in order.into_iter().enumerate() {
+        let (ep, token, underlay, me) = (
+            hop.endpoint[idx].clone(),
+            hop.token.clone(),
+            underlay.clone(),
+            me.clone(),
+        );
+        set.spawn(async move {
+            tokio::time::sleep(STAGGER * rank as u32).await;
+            (idx, attempt(ep, token, underlay, me, server_key).await)
+        });
+    }
+    let mut errors = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((idx, Ok((carrier, session)))) => {
+                memory.remember(hop_idx, idx);
+                set.abort_all();
+                return Ok(Connected {
+                    carrier,
+                    session,
+                    endpoint: idx,
+                });
+            }
+            Ok((idx, Err(e))) => errors.push(format!("{}: {e}", hop.endpoint[idx].label())),
+            Err(_) => {}
+        }
+    }
+    Err(format!("could not reach hop {}: {}", hop_idx + 1, errors.join("; ")).into())
+}
