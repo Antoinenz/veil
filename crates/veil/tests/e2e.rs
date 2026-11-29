@@ -1,7 +1,7 @@
 //! End to end: veil server + client + local SOCKS5 proxy, carrying real TCP.
 
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -13,7 +13,7 @@ use tokio::{
 use veil::{
     client::{self, Log, State},
     config::{ClientConfig, Endpoint, Hop},
-    exit::{Exit, ExitSpec, Exits},
+    exit::{Exit, ExitConfig, ExitSpec, Exits},
     mux::Target,
     server,
     transport::{
@@ -35,6 +35,8 @@ impl Rig {
         Hop {
             key: to_hex(&self.server_key.public),
             token: token.into(),
+            enroll: None,
+            exit: None,
             endpoint: endpoints,
         }
     }
@@ -95,7 +97,7 @@ async fn spy_proxy() -> SpyProxy {
             let (mut c, _) = l.accept().await.unwrap();
             let seen = s2.clone();
             tokio::spawn(async move {
-                let Ok(target) = veil::socks::accept(&mut c).await else {
+                let Ok((target, _user)) = veil::socks::accept(&mut c).await else {
                     return;
                 };
                 seen.lock().unwrap().push(target.to_string());
@@ -133,6 +135,7 @@ async fn start_client(rig: &Rig, token: &str) -> client::Handle {
     let cfg = ClientConfig {
         listen: "127.0.0.1:0".into(),
         ca_file: None,
+        exit: None,
         hops: vec![rig.hop(vec![Endpoint::ws(&rig.ws_url)], token)],
     };
     start_client_cfg(cfg, &rig.client_key).await
@@ -171,6 +174,8 @@ async fn can_connect(
     let hop = Hop {
         key: to_hex(&pinned.public),
         token: token.into(),
+        enroll: None,
+        exit: None,
         endpoint: vec![endpoint],
     };
     connect_hop(&hop, 0, &Underlay::Direct, me, &Memory::default(), None)
@@ -203,6 +208,7 @@ async fn raw_tcp_transport_works() {
     let cfg = ClientConfig {
         listen: "127.0.0.1:0".into(),
         ca_file: None,
+        exit: None,
         hops: vec![rig.hop(vec![Endpoint::tcp(&rig.tcp_addr)], "")],
     };
     let h = start_client_cfg(cfg, &rig.client_key).await;
@@ -277,6 +283,7 @@ async fn falls_back_to_a_working_endpoint() {
     let cfg = ClientConfig {
         listen: "127.0.0.1:0".into(),
         ca_file: None,
+        exit: None,
         hops: vec![hop],
     };
     let h = start_client_cfg(cfg, &rig.client_key).await;
@@ -292,12 +299,13 @@ async fn three_hops_each_see_only_the_next() {
     let spy_b = spy_proxy().await;
     let me = Keypair::generate().unwrap(); // every server enrols the same client
     let c = start_with_client(&me, Exits::direct()).await;
-    let b = start_with_client(&me, Exits::only(Exit::Socks(spy_b.addr.to_string()))).await;
-    let a = start_with_client(&me, Exits::only(Exit::Socks(spy_a.addr.to_string()))).await;
+    let b = start_with_client(&me, Exits::only(Exit::socks(spy_b.addr.to_string()))).await;
+    let a = start_with_client(&me, Exits::only(Exit::socks(spy_a.addr.to_string()))).await;
 
     let cfg = ClientConfig {
         listen: "127.0.0.1:0".into(),
         ca_file: None,
+        exit: None,
         hops: vec![
             a.hop(vec![Endpoint::ws(&a.ws_url)], ""),
             b.hop(vec![Endpoint::tcp(&b.tcp_addr)], ""),
@@ -328,47 +336,350 @@ async fn start_with_client(me: &Keypair, exits: Exits) -> Rig {
     start_server_with(cfg, me.clone()).await
 }
 
+fn socks_exit(addr: SocketAddr) -> ExitConfig {
+    ExitConfig {
+        spec: ExitSpec::Socks {
+            addr: addr.to_string(),
+        },
+        allow_lan: true,
+        allow_loopback: true,
+    }
+}
+
+fn direct_exit(allow_loopback: bool) -> ExitConfig {
+    ExitConfig {
+        spec: ExitSpec::Direct,
+        allow_lan: false,
+        allow_loopback,
+    }
+}
+
+fn exits_of(list: Vec<(&str, ExitConfig)>, default: &str, kp: &Keypair) -> Exits {
+    let specs: BTreeMap<String, ExitConfig> =
+        list.into_iter().map(|(n, c)| (n.to_string(), c)).collect();
+    Exits::build(&specs, Some(default), kp).unwrap()
+}
+
+/// A server with exits `home` (direct) and `webhost` (through `spy`), and one device.
+async fn two_exit_server(
+    allowed: Option<Vec<String>>,
+    home_loopback: bool,
+    spy: &SpyProxy,
+) -> (Rig, Keypair) {
+    let device = Keypair::generate().unwrap();
+    let mut cfg = server::Config::new(Keypair::generate().unwrap());
+    cfg.exits = exits_of(
+        vec![
+            ("home", direct_exit(home_loopback)),
+            ("webhost", socks_exit(spy.addr)),
+        ],
+        "home",
+        &cfg.keypair,
+    );
+    cfg.authorized.insert(device.public, allowed);
+    (start_server_with(cfg, device.clone()).await, device)
+}
+
+async fn client_for(rig: &Rig, key: &Keypair) -> client::Handle {
+    let cfg = ClientConfig {
+        listen: "127.0.0.1:0".into(),
+        ca_file: None,
+        exit: None,
+        hops: vec![rig.hop(vec![Endpoint::ws(&rig.ws_url)], "")],
+    };
+    start_client_cfg(cfg, key).await
+}
+
+/// SOCKS5 CONNECT with a username (which names the exit); returns the reply code.
+async fn socks_connect_as(proxy: SocketAddr, target: SocketAddr, user: &str) -> (TcpStream, u8) {
+    let mut s = TcpStream::connect(proxy).await.unwrap();
+    s.write_all(&[5, 2, 0, 2]).await.unwrap();
+    let mut sel = [0u8; 2];
+    s.read_exact(&mut sel).await.unwrap();
+    assert_eq!(sel, [5, 2], "server picks username/password");
+    let mut auth = vec![1, user.len() as u8];
+    auth.extend_from_slice(user.as_bytes());
+    auth.extend_from_slice(&[1, b'x']);
+    s.write_all(&auth).await.unwrap();
+    let mut ok = [0u8; 2];
+    s.read_exact(&mut ok).await.unwrap();
+    assert_eq!(ok, [1, 0]);
+    let std::net::IpAddr::V4(ip) = target.ip() else {
+        panic!()
+    };
+    let mut req = vec![5, 1, 0, 1];
+    req.extend_from_slice(&ip.octets());
+    req.extend_from_slice(&target.port().to_be_bytes());
+    s.write_all(&req).await.unwrap();
+    let mut rep = [0u8; 10];
+    s.read_exact(&mut rep).await.unwrap();
+    (s, rep[1])
+}
+
 #[tokio::test]
-async fn each_client_can_have_its_own_exit() {
+async fn a_device_can_be_limited_to_some_exits() {
     let echo = echo_server().await;
     let spy = spy_proxy().await;
-    let mac = Keypair::generate().unwrap();
-    let phone = Keypair::generate().unwrap();
-
-    let mut specs = HashMap::new();
-    specs.insert(
-        "webhost".to_string(),
-        ExitSpec::Socks {
-            addr: spy.addr.to_string(),
-        },
-    );
-    let mut cfg = server::Config::new(Keypair::generate().unwrap());
-    cfg.exits = Exits::build(&specs, None).unwrap();
-    cfg.authorized.insert(mac.public, Some("webhost".into()));
-    cfg.authorized.insert(phone.public, None); // default: direct
-    let rig = start_server_with(cfg, mac.clone()).await;
-
-    let mk = |key: &Keypair| {
-        let c = ClientConfig {
-            listen: "127.0.0.1:0".into(),
-            ca_file: None,
-            hops: vec![rig.hop(vec![Endpoint::ws(&rig.ws_url)], "")],
-        };
-        (c, key.clone())
-    };
-    let (c1, k1) = mk(&mac);
-    let h1 = start_client_cfg(c1, &k1).await;
-    echo_roundtrip(&h1, echo, b"mac").await;
+    // This device may only use `webhost`, so that is also its default.
+    let (rig, key) = two_exit_server(Some(vec!["webhost".into()]), true, &spy).await;
+    let h = client_for(&rig, &key).await;
+    assert_eq!(h.exits(), vec!["webhost".to_string()]);
+    echo_roundtrip(&h, echo, b"limited").await;
     assert_eq!(
         spy.seen.lock().unwrap().len(),
         1,
-        "mac leaves through the web host exit"
+        "left through the web host exit"
     );
 
-    let (c2, k2) = mk(&phone);
-    let h2 = start_client_cfg(c2, &k2).await;
-    echo_roundtrip(&h2, echo, b"phone").await;
-    assert_eq!(spy.seen.lock().unwrap().len(), 1, "phone leaves directly");
+    // An unrestricted device gets the server default (`home`) first and may switch.
+    let (rig, key) = two_exit_server(None, true, &spy).await;
+    let h = client_for(&rig, &key).await;
+    assert_eq!(h.exits(), vec!["home".to_string(), "webhost".to_string()]);
+    let before = spy.seen.lock().unwrap().len();
+    echo_roundtrip(&h, echo, b"default").await;
+    assert_eq!(
+        spy.seen.lock().unwrap().len(),
+        before,
+        "default exit is direct"
+    );
+}
+
+#[tokio::test]
+async fn the_exit_can_be_switched_without_reconnecting() {
+    let echo = echo_server().await;
+    let spy = spy_proxy().await;
+    let (rig, key) = two_exit_server(None, true, &spy).await;
+    let h = client_for(&rig, &key).await;
+    assert_eq!(h.exit().as_deref(), Some("home"));
+
+    h.set_exit(Some("webhost".into()));
+    echo_roundtrip(&h, echo, b"via web host").await;
+    assert_eq!(spy.seen.lock().unwrap().len(), 1);
+
+    // `next_exit` cycles through what the server offers.
+    assert_eq!(h.next_exit().as_deref(), Some("home"));
+    echo_roundtrip(&h, echo, b"back home").await;
+    assert_eq!(
+        spy.seen.lock().unwrap().len(),
+        1,
+        "no new web host connection"
+    );
+
+    // A SOCKS username names the exit for just that connection.
+    let (mut s, code) = socks_connect_as(h.socks_addr, echo, "webhost").await;
+    assert_eq!(code, 0);
+    s.write_all(b"per connection").await.unwrap();
+    let mut buf = [0u8; 14];
+    s.read_exact(&mut buf).await.unwrap();
+    assert_eq!(spy.seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_unavailable_exit_is_refused_never_replaced_by_the_default() {
+    let echo = echo_server().await;
+    let spy = spy_proxy().await;
+    let (rig, key) = two_exit_server(Some(vec!["home".into()]), true, &spy).await;
+    let h = client_for(&rig, &key).await;
+    // `webhost` exists on the server but not for this device; `nope` exists nowhere.
+    for wanted in ["webhost", "nope"] {
+        let (_, code) = socks_connect_as(h.socks_addr, echo, wanted).await;
+        assert_eq!(code, 2, "{wanted}: not allowed by ruleset");
+    }
+    assert!(
+        spy.seen.lock().unwrap().is_empty(),
+        "nothing leaked through another exit"
+    );
+    // Its own exit still works.
+    echo_roundtrip(&h, echo, b"fine").await;
+}
+
+#[tokio::test]
+async fn direct_exits_keep_clients_off_the_servers_own_network() {
+    let echo = echo_server().await; // lives on 127.0.0.1: the server's own loopback
+    let spy = spy_proxy().await;
+    let (rig, key) = two_exit_server(None, false, &spy).await;
+    let h = client_for(&rig, &key).await;
+    let (_, code) = socks_connect(h.socks_addr, echo).await;
+    assert_eq!(code, 2, "loopback is refused by default");
+
+    let (rig, key) = two_exit_server(None, true, &spy).await;
+    let h = client_for(&rig, &key).await;
+    echo_roundtrip(&h, echo, b"allowed").await;
+}
+
+#[tokio::test]
+async fn one_time_invite_enrols_a_new_device() {
+    let echo = echo_server().await;
+    let dir = std::env::temp_dir().join(format!("veil-invite-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (authz, invites) = (dir.join("authorized"), dir.join("invites"));
+    std::fs::write(&authz, "").unwrap();
+
+    let mut cfg = server::Config::new(Keypair::generate().unwrap());
+    cfg.authorized_file = Some(authz.clone());
+    cfg.invites_file = Some(invites.clone());
+    let me = Keypair::generate().unwrap();
+    let rig = start_server_with(cfg, me.clone()).await;
+
+    let rec = veil::admin::create_invite(&invites, "my laptop", None, 1).unwrap();
+    let mut hop = rig.hop(vec![Endpoint::ws(&rig.ws_url)], "");
+    hop.enroll = Some(rec.code.clone());
+    let conf = |hop: Hop| ClientConfig {
+        listen: "127.0.0.1:0".into(),
+        ca_file: None,
+        exit: None,
+        hops: vec![hop],
+    };
+
+    // Not enrolled and no code: refused.
+    assert!(!can_connect(&rig, Endpoint::ws(&rig.ws_url), "", &me, &rig.server_key).await);
+    // With the code: let in, and remembered.
+    let h = start_client_cfg(conf(hop.clone()), &me).await;
+    echo_roundtrip(&h, echo, b"enrolled").await;
+    let text = std::fs::read_to_string(&authz).unwrap();
+    assert!(
+        text.contains(&to_hex(&me.public)) && text.contains("my-laptop"),
+        "{text}"
+    );
+    assert!(
+        std::fs::read_to_string(&invites).unwrap().trim().is_empty(),
+        "invite was spent"
+    );
+    drop(h);
+
+    // The same code cannot enrol a second device ...
+    let other = Keypair::generate().unwrap();
+    assert!(
+        connect_hop(&hop, 0, &Underlay::Direct, &other, &Memory::default(), None)
+            .await
+            .is_err()
+    );
+    // ... but the enrolled one keeps working without any code.
+    let mut plain = hop.clone();
+    plain.enroll = None;
+    let h = start_client_cfg(conf(plain), &me).await;
+    echo_roundtrip(&h, echo, b"again").await;
+
+    // An expired invite is no good.
+    let stale = veil::admin::create_invite(&invites, "late", None, 0).unwrap();
+    let mut hop2 = rig.hop(vec![Endpoint::ws(&rig.ws_url)], "");
+    hop2.enroll = Some(stale.code);
+    let third = Keypair::generate().unwrap();
+    assert!(connect_hop(
+        &hop2,
+        0,
+        &Underlay::Direct,
+        &third,
+        &Memory::default(),
+        None
+    )
+    .await
+    .is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn revoking_a_device_removes_it() {
+    let dir = std::env::temp_dir().join(format!("veil-revoke-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("authorized");
+    let (a, b) = (Keypair::generate().unwrap(), Keypair::generate().unwrap());
+    std::fs::write(
+        &path,
+        format!(
+            "# devices\n{} # Antoine's phone\n{} exits=home  # laptop\n",
+            to_hex(&a.public),
+            to_hex(&b.public)
+        ),
+    )
+    .unwrap();
+    let list = veil::admin::list_clients(&path);
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[1].exits, Some(vec!["home".to_string()]));
+    assert!(
+        veil::admin::revoke(&path, "x").is_err(),
+        "selector too short"
+    );
+    assert!(veil::admin::revoke(&path, "nobody").unwrap().is_empty());
+    let gone = veil::admin::revoke(&path, "phone").unwrap();
+    assert_eq!(gone.len(), 1);
+    let left = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !left.contains(&to_hex(&a.public))
+            && left.contains(&to_hex(&b.public))
+            && left.contains("# devices")
+    );
+    assert_eq!(
+        veil::admin::revoke(&path, &to_hex(&b.public)[..8])
+            .unwrap()
+            .len(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_revoked_device_is_cut_off_while_connected() {
+    let echo = echo_server().await;
+    let dir = std::env::temp_dir().join(format!("veil-live-revoke-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let authz = dir.join("authorized");
+    let me = Keypair::generate().unwrap();
+    std::fs::write(&authz, format!("{}  # laptop\n", to_hex(&me.public))).unwrap();
+    let mut cfg = server::Config::new(Keypair::generate().unwrap());
+    cfg.authorized_file = Some(authz.clone());
+    cfg.revoke_check = Duration::from_millis(200);
+    let rig = start_server_with(cfg, me.clone()).await;
+    let h = start_client(&rig, "").await;
+    echo_roundtrip(&h, echo, b"before").await;
+
+    veil::admin::revoke(&authz, "laptop").unwrap();
+    let mut st = h.status.clone();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        st.wait_for(|s| s.state != State::Connected),
+    )
+    .await
+    .expect("session ends soon after revocation")
+    .unwrap();
+    let (_, code) = socks_connect(h.socks_addr, echo).await;
+    assert_ne!(code, 0, "no traffic after revocation");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn an_exit_can_be_another_veil_server() {
+    // client -> S1 -(exit "vps")-> S2 -> echo. S1 uses its own key as its identity on S2.
+    let echo = echo_server().await;
+    let s1_key = Keypair::generate().unwrap();
+    let s2 = start_with_client(&s1_key, Exits::direct()).await;
+
+    let device = Keypair::generate().unwrap();
+    let mut cfg = server::Config::new(s1_key.clone());
+    cfg.exits = exits_of(
+        vec![(
+            "vps",
+            ExitConfig {
+                spec: ExitSpec::Veil {
+                    url: s2.ws_url.clone(),
+                    key: to_hex(&s2.server_key.public),
+                    token: String::new(),
+                    enroll: None,
+                    exit: None,
+                    ca_file: None,
+                },
+                allow_lan: true,
+                allow_loopback: true,
+            },
+        )],
+        "vps",
+        &s1_key,
+    );
+    cfg.authorized.insert(device.public, None);
+    let s1 = start_server_with(cfg, device.clone()).await;
+    let h = client_for(&s1, &device).await;
+    assert_eq!(h.exits(), vec!["vps".to_string()]);
+    echo_roundtrip(&h, echo, b"through two servers").await;
 }
 
 #[tokio::test]
@@ -381,7 +692,7 @@ async fn authorized_file_syntax_and_exits() {
         to_hex(&k2.public)
     );
     let m = server::parse_authorized(&text).unwrap();
-    assert_eq!(m[&k1.public].as_deref(), Some("rossi"));
+    assert_eq!(m[&k1.public], Some(vec!["rossi".to_string()]));
     assert_eq!(m[&k2.public], None);
     assert!(server::parse_authorized("nothex").is_err());
     assert!(server::parse_authorized(&format!("{} bogus=1", to_hex(&k1.public))).is_err());
@@ -528,9 +839,12 @@ async fn wss_with_a_private_ca() {
     let cfg = ClientConfig {
         listen: "127.0.0.1:0".into(),
         ca_file: cert_path.to_str().map(String::from),
+        exit: None,
         hops: vec![Hop {
             key: server_pub,
             token: String::new(),
+            enroll: None,
+            exit: None,
             endpoint: vec![Endpoint::ws(&format!("wss://localhost:{port}/"))],
         }],
     };
