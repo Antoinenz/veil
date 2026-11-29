@@ -25,6 +25,12 @@ pub async fn load_or_create(path: &str) -> Result<Keypair, BoxError> {
 }
 
 async fn write_private(path: &str, contents: String) -> Result<(), BoxError> {
+    if let Some(dir) = std::path::Path::new(path)
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+    {
+        tokio::fs::create_dir_all(dir).await?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

@@ -1,9 +1,17 @@
 //! Server: accepts WebSocket upgrades, authenticates, runs the Noise handshake,
-//! then (spike) echoes packets. Unauthenticated requests get a decoy response.
+//! then dials out for each stream the client opens (directly, or through an
+//! upstream SOCKS5 proxy). Unauthenticated requests get a decoy response.
+//!
+//! The server only makes outbound connections for clients, so it works behind
+//! CGNAT when fronted by Cloudflare Tunnel (which dials out to Cloudflare).
 
-use crate::{BoxError, AUTH_HEADER};
+use crate::{
+    link,
+    mux::{Incoming, OpenError, Stats, Target},
+    socks, BoxError, AUTH_HEADER,
+};
 use futures_util::{SinkExt, StreamExt};
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{
     accept_hdr_async,
@@ -15,12 +23,16 @@ use tokio_tungstenite::{
 };
 use veil_proto::{Handshake, Key, Keypair};
 
+const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub struct Config {
     pub keypair: Keypair,
     /// Required `x-veil-auth` value; empty disables the check.
     pub token: String,
     /// Enrolled client public keys.
     pub authorized: HashSet<Key>,
+    /// Chain outbound connections through this SOCKS5 proxy (`host:port`).
+    pub upstream_socks: Option<String>,
 }
 
 pub async fn bind(addr: &str) -> std::io::Result<TcpListener> {
@@ -42,42 +54,84 @@ fn decoy() -> ErrorResponse {
     http::Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/html; charset=utf-8")
-        .body(Some("<!doctype html><title>Welcome</title><h1>It works.</h1>".to_string()))
+        .body(Some(
+            "<!doctype html><title>Welcome</title><h1>It works.</h1>".to_string(),
+        ))
         .unwrap()
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 async fn handle(stream: TcpStream, cfg: Arc<Config>) -> Result<(), BoxError> {
     stream.set_nodelay(true)?;
     let token = cfg.token.clone();
+    #[allow(clippy::result_large_err)] // signature fixed by tungstenite
     let gate = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
         let ok = token.is_empty()
-            || req.headers().get(AUTH_HEADER).and_then(|v| v.to_str().ok()) == Some(token.as_str());
-        if ok { Ok(resp) } else { Err(decoy()) }
+            || req
+                .headers()
+                .get(AUTH_HEADER)
+                .is_some_and(|v| ct_eq(v.as_bytes(), token.as_bytes()));
+        if ok {
+            Ok(resp)
+        } else {
+            Err(decoy())
+        }
     };
-    let ws = accept_hdr_async(stream, gate).await?;
-    let (mut tx, mut rx) = ws.split();
+    let mut ws = accept_hdr_async(stream, gate).await?;
 
-    let msg1 = match rx.next().await {
+    let msg1 = match ws.next().await {
         Some(Ok(Message::Binary(b))) => b,
         _ => return Ok(()),
     };
-    let (mut session, msg2, client_key) = Handshake::respond(&cfg.keypair, &msg1)?;
+    let (session, msg2, client_key) = Handshake::respond(&cfg.keypair, &msg1)?;
     if !cfg.authorized.contains(&client_key) {
         return Ok(()); // unknown device: drop silently
     }
-    tx.send(Message::Binary(msg2.into())).await?;
+    ws.send(Message::Binary(msg2.into())).await?;
 
-    while let Some(msg) = rx.next().await {
-        match msg? {
-            Message::Binary(ct) => {
-                let pkt = session.decrypt(&ct)?;
-                // Spike: echo. Next step: write `pkt` to the TUN device, and
-                // send packets read from TUN back through `session.encrypt`.
-                tx.send(Message::Binary(session.encrypt(&pkt)?.into())).await?;
-            }
-            Message::Close(_) => break,
-            _ => {}
-        }
+    let mut link = link::start(ws, session, Arc::new(Stats::default()));
+    while let Some(req) = link.incoming.recv().await {
+        let upstream = cfg.upstream_socks.clone();
+        tokio::spawn(relay(req, upstream));
     }
     Ok(())
+}
+
+async fn dial(target: &Target, upstream: Option<&str>) -> std::io::Result<TcpStream> {
+    let fut = async {
+        match upstream {
+            Some(proxy) => socks::connect_via(proxy, target).await,
+            None => match target {
+                Target::Domain(d, p) => TcpStream::connect((d.as_str(), *p)).await,
+                Target::Ip(ip, p) => TcpStream::connect((*ip, *p)).await,
+            },
+        }
+    };
+    tokio::time::timeout(DIAL_TIMEOUT, fut)
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+}
+
+fn classify(e: &std::io::Error) -> OpenError {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        ConnectionRefused => OpenError::Refused,
+        TimedOut => OpenError::Timeout,
+        HostUnreachable | NetworkUnreachable | NotFound => OpenError::Unreachable,
+        _ => OpenError::General,
+    }
+}
+
+async fn relay(req: Incoming, upstream: Option<String>) {
+    match dial(&req.target, upstream.as_deref()).await {
+        Ok(mut tcp) => {
+            let _ = tcp.set_nodelay(true);
+            let mut local = req.accept().await;
+            let _ = tokio::io::copy_bidirectional(&mut local, &mut tcp).await;
+        }
+        Err(e) => req.reject(classify(&e)).await,
+    }
 }
