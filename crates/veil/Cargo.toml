@@ -23,6 +23,8 @@ bytes = "1"
 tokio-util = { version = "0.7", default-features = false, features = ["codec"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+base64 = "0.22"
+serde_json = "1"
 ratatui = { version = "0.30", optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }

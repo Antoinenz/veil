@@ -78,6 +78,14 @@ pub struct Hop {
     /// Value for the `x-veil-auth` header on `ws` endpoints; empty for none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token: String,
+    /// One-time invite code: sent on the first connection so the server enrols this
+    /// device's key. Harmless afterwards (the server ignores a spent code).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enroll: Option<String>,
+    /// For a hop that is not the last: the exit this hop uses to reach the next hop
+    /// (use one that connects directly). The last hop's exit is the top-level `exit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<String>,
     pub endpoint: Vec<Endpoint>,
 }
 
@@ -89,6 +97,9 @@ pub struct ClientConfig {
     pub hops: Vec<Hop>,
     /// Extra trusted CA certificates (PEM) for `wss://` endpoints with a private CA.
     pub ca_file: Option<String>,
+    /// Which of the server's exits to use by default (its own default if `None`).
+    /// Can be changed at any time without reconnecting.
+    pub exit: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -99,10 +110,14 @@ struct Raw {
     server_key: String,
     #[serde(default)]
     token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enroll: Option<String>,
     #[serde(default = "default_listen")]
     listen: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ca_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit: Option<String>,
     #[serde(default, rename = "hop", skip_serializing_if = "Vec::is_empty")]
     hops: Vec<Hop>,
 }
@@ -117,6 +132,7 @@ impl Default for ClientConfig {
             listen: default_listen(),
             hops: vec![],
             ca_file: None,
+            exit: None,
         }
     }
 }
@@ -147,9 +163,12 @@ impl ClientConfig {
             hops: vec![Hop {
                 key: key.into(),
                 token: token.into(),
+                enroll: None,
+                exit: None,
                 endpoint: vec![Endpoint::ws(url)],
             }],
             ca_file: None,
+            exit: None,
         }
     }
 
@@ -178,6 +197,8 @@ impl ClientConfig {
             vec![Hop {
                 key: raw.server_key,
                 token: raw.token,
+                enroll: raw.enroll,
+                exit: None,
                 endpoint: vec![Endpoint::ws(&raw.url)],
             }]
         } else {
@@ -187,6 +208,7 @@ impl ClientConfig {
             listen: raw.listen,
             hops,
             ca_file: raw.ca_file,
+            exit: raw.exit,
         })
     }
 
@@ -197,13 +219,17 @@ impl ClientConfig {
                 url: h.endpoint[0].url.clone().unwrap_or_default(),
                 server_key: h.key.clone(),
                 token: h.token.clone(),
+                enroll: h.enroll.clone(),
                 listen: self.listen.clone(),
                 ca_file: self.ca_file.clone(),
+                exit: self.exit.clone(),
                 hops: vec![],
             }
         } else {
             Raw {
                 listen: self.listen.clone(),
+                ca_file: self.ca_file.clone(),
+                exit: self.exit.clone(),
                 hops: self.hops.clone(),
                 ..Default::default()
             }
@@ -272,6 +298,73 @@ impl ClientConfig {
     }
 }
 
+// ---- invite links ----------------------------------------------------------
+
+/// What `veil server invite` prints and `veil add` / the UI accept: everything a new
+/// device needs to connect and enrol itself, as one copy-pasteable string.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Invite {
+    /// Human name of the server (shown, not used for connecting).
+    #[serde(default)]
+    pub name: String,
+    pub url: String,
+    pub key: String,
+    #[serde(default)]
+    pub token: String,
+    /// One-time enrolment code.
+    pub enroll: String,
+    /// Exit to start with (the server's default if absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<String>,
+}
+
+const INVITE_PREFIX: &str = "veil1:";
+
+impl Invite {
+    pub fn encode(&self) -> String {
+        use base64::Engine;
+        let json = serde_json::to_vec(self).expect("invite serialises");
+        format!(
+            "{INVITE_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+        )
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        use base64::Engine;
+        let s: String = s.split_whitespace().collect(); // tolerate wrapped/pasted-with-spaces links
+        let body = s
+            .strip_prefix(INVITE_PREFIX)
+            .ok_or("not a veil invite (should start with veil1:)")?;
+        let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(body)
+            .map_err(|_| "the invite is damaged (bad encoding); copy the whole line")?;
+        let inv: Invite =
+            serde_json::from_slice(&json).map_err(|_| "the invite is damaged (bad contents)")?;
+        veil_proto::key_from_hex(&inv.key).map_err(|_| "the invite has an invalid server key")?;
+        if !(inv.url.starts_with("ws://") || inv.url.starts_with("wss://")) {
+            return Err("the invite has an invalid url".into());
+        }
+        Ok(inv)
+    }
+
+    /// The client configuration this invite sets up.
+    pub fn into_config(self) -> ClientConfig {
+        ClientConfig {
+            listen: default_listen(),
+            hops: vec![Hop {
+                key: self.key,
+                token: self.token,
+                enroll: Some(self.enroll),
+                exit: None,
+                endpoint: vec![Endpoint::ws(&self.url)],
+            }],
+            ca_file: None,
+            exit: self.exit,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +395,35 @@ mod tests {
         assert!(!c.is_simple());
         assert!(c.validate().is_ok());
         assert_eq!(ClientConfig::from_toml(&c.to_toml().unwrap()).unwrap(), c);
+    }
+
+    #[test]
+    fn invites_round_trip_and_reject_damage() {
+        let inv = Invite {
+            name: "vpn.rossi.nz".into(),
+            url: "wss://vpn.rossi.nz/".into(),
+            key: "ab".repeat(32),
+            token: "tok".into(),
+            enroll: "deadbeef".into(),
+            exit: Some("rossi".into()),
+        };
+        let s = inv.encode();
+        assert!(s.starts_with("veil1:") && !s.contains(' '));
+        assert_eq!(Invite::parse(&s).unwrap(), inv);
+        // pasted across lines with stray whitespace
+        let wrapped = format!("  {}\n{}  ", &s[..20], &s[20..]);
+        assert_eq!(Invite::parse(&wrapped).unwrap(), inv);
+        assert!(Invite::parse("hello").is_err());
+        assert!(Invite::parse("veil1:!!!").is_err());
+        assert!(Invite::parse(&s[..s.len() - 6]).is_err());
+        let cfg = inv.into_config();
+        assert!(cfg.validate().is_ok() && cfg.exit.as_deref() == Some("rossi"));
+        assert_eq!(cfg.hops[0].enroll.as_deref(), Some("deadbeef"));
+        // and survives the flat toml form
+        assert_eq!(
+            ClientConfig::from_toml(&cfg.to_toml().unwrap()).unwrap(),
+            cfg
+        );
     }
 
     #[test]

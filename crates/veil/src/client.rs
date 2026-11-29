@@ -63,7 +63,7 @@ async fn connect_route(
             done: d,
         } = link::start(c.carrier, c.session, hop_stats);
         done.spawn(async move { d.await.unwrap_or_else(|e| Err(e.to_string().into())) });
-        underlay = Underlay::Via(m.clone());
+        underlay = Underlay::Via(m.clone(), hop.exit.clone());
         mux = Some(m);
     }
     Ok(Route {
@@ -137,6 +137,8 @@ pub struct Handle {
     enabled: watch::Sender<bool>,
     /// Address the SOCKS5 proxy actually bound to.
     pub socks_addr: std::net::SocketAddr,
+    /// The exit new connections use unless the SOCKS username names another.
+    exit: Arc<Mutex<Option<String>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -147,6 +149,41 @@ impl Handle {
     pub fn enabled(&self) -> bool {
         *self.enabled.borrow()
     }
+
+    /// Exits the server offers this device, default first (empty until connected).
+    pub fn exits(&self) -> Vec<String> {
+        self.stats.exits.lock().unwrap().clone()
+    }
+
+    /// The exit in use: the one chosen, else the server's default.
+    pub fn exit(&self) -> Option<String> {
+        self.exit
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| self.exits().into_iter().next())
+    }
+
+    /// Choose the exit for new connections. Takes effect immediately, no reconnect.
+    pub fn set_exit(&self, name: Option<String>) {
+        *self.exit.lock().unwrap() = name;
+    }
+
+    /// Switch to the next exit the server offers; returns its name.
+    pub fn next_exit(&self) -> Option<String> {
+        let list = self.exits();
+        if list.is_empty() {
+            return None;
+        }
+        let cur = self.exit();
+        let i = cur
+            .as_ref()
+            .and_then(|c| list.iter().position(|n| n == c))
+            .map_or(0, |i| (i + 1) % list.len());
+        self.set_exit(Some(list[i].clone()));
+        Some(list[i].clone())
+    }
+
     pub fn stop(&self) {
         for t in &self.tasks {
             t.abort();
@@ -171,6 +208,7 @@ pub async fn start(
     cfg.validate()?;
     let listener = TcpListener::bind(&cfg.listen).await?;
     let socks_addr = listener.local_addr()?;
+    let cfg_exit = cfg.exit.clone();
     let stats = Arc::new(Stats::default());
     let (status_tx, status_rx) = watch::channel(Status {
         state: State::Off,
@@ -189,7 +227,8 @@ pub async fn start(
         enabled_rx,
         mux_tx,
     ));
-    let lis = tokio::spawn(listen(listener, mux_rx, log.clone()));
+    let exit = Arc::new(Mutex::new(cfg_exit));
+    let lis = tokio::spawn(listen(listener, mux_rx, log.clone(), exit.clone()));
     log.push(format!("SOCKS5 proxy listening on {socks_addr}"));
     Ok(Handle {
         status: status_rx,
@@ -197,6 +236,7 @@ pub async fn start(
         log,
         enabled: enabled_tx,
         socks_addr,
+        exit,
         tasks: vec![sup, lis],
     })
 }
@@ -283,43 +323,88 @@ async fn supervise(
     }
 }
 
-async fn listen(listener: TcpListener, mux: watch::Receiver<Option<Mux>>, log: Arc<Log>) {
+async fn listen(
+    listener: TcpListener,
+    mux: watch::Receiver<Option<Mux>>,
+    log: Arc<Log>,
+    exit: Arc<Mutex<Option<String>>>,
+) {
     loop {
         let Ok((sock, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
         let current = mux.borrow().clone();
+        let default_exit = exit.lock().unwrap().clone();
         let log = log.clone();
         tokio::spawn(async move {
-            let _ = proxy_conn(sock, current, &log).await;
+            let _ = proxy_conn(sock, current, default_exit, &log).await;
         });
     }
 }
 
-async fn proxy_conn(mut sock: TcpStream, mux: Option<Mux>, log: &Log) -> std::io::Result<()> {
+async fn proxy_conn(
+    mut sock: TcpStream,
+    mux: Option<Mux>,
+    default_exit: Option<String>,
+    log: &Log,
+) -> std::io::Result<()> {
     sock.set_nodelay(true)?;
-    let target = socks::accept(&mut sock).await?;
+    let (target, user) = socks::accept(&mut sock).await?;
     let Some(mux) = mux else {
         socks::reply(&mut sock, socks::REP_GENERAL).await?;
         return Ok(());
     };
-    match mux.open(&target).await {
+    // A SOCKS username names the exit for this one connection (socks5://home@127.0.0.1:1080).
+    let exit = user.or(default_exit);
+    match mux.open(&target, exit.as_deref()).await {
         Ok(mut stream) => {
             socks::reply(&mut sock, socks::REP_OK).await?;
             let _ = tokio::io::copy_bidirectional(&mut sock, &mut stream).await;
         }
         Err(e) => {
-            log.push(format!("{target}: {e}"));
+            log.push(format!(
+                "{target}: {e}{}",
+                exit.map(|x| format!(" (exit {x})")).unwrap_or_default()
+            ));
             let code = match e {
                 OpenError::Refused => socks::REP_REFUSED,
                 OpenError::Unreachable => socks::REP_HOST_UNREACHABLE,
                 OpenError::Timeout => socks::REP_TTL_EXPIRED,
                 OpenError::Unsupported => socks::REP_CMD_UNSUPPORTED,
+                OpenError::Forbidden => socks::REP_NOT_ALLOWED,
                 OpenError::General | OpenError::Disconnected => socks::REP_GENERAL,
             };
             socks::reply(&mut sock, code).await?;
         }
     }
     Ok(())
+}
+
+/// Keep a session to another server alive (used by `veil` exits). Returns the
+/// current mux, `None` while reconnecting, and the task to abort to stop it.
+pub fn keep_route(
+    cfg: ClientConfig,
+    keypair: Keypair,
+) -> (watch::Receiver<Option<Mux>>, tokio::task::JoinHandle<()>) {
+    let (mux_tx, mux_rx) = watch::channel::<Option<Mux>>(None);
+    let task = tokio::spawn(async move {
+        let (_enabled_tx, enabled_rx) = watch::channel(true); // kept alive by this scope
+        let (status_tx, _status_rx) = watch::channel(Status {
+            state: State::Off,
+            since: Instant::now(),
+            last_error: None,
+        });
+        supervise(
+            cfg,
+            keypair,
+            Arc::new(Stats::default()),
+            Log::new(true),
+            status_tx,
+            enabled_rx,
+            mux_tx,
+        )
+        .await;
+    });
+    (mux_rx, task)
 }
