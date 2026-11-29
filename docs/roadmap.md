@@ -38,8 +38,12 @@ Out of scope for now: invite/sharing UX, mobile apps, GUI, the public paid netwo
 
 0. **Spike (done)** — Noise IK over WebSocket, token gate + decoy, loopback ingress,
    tests, size/RSS measurements. See results below.
-1. **Data path** — TUN (Linux first), packet pump both directions, keepalive, reconnect,
-   MTU/MSS clamping, server NAT/forwarding setup.
+1. **Data path** — **SOCKS5 stream mux first (done)**: local SOCKS5 proxy, one stream per
+   connection over the Noise session with credit-based flow control, keepalive, reconnect
+   with backoff, optional upstream SOCKS5 on the server, ratatui client. Chosen over a TUN
+   because it needs no root, avoids TCP-over-TCP, and matches the existing
+   Tailscale + SOCKS setup it replaces. **TUN mode (whole-device VPN)** comes later:
+   packet pump, MTU/MSS clamping, server NAT.
 2. **Detectability harness** — pcap veil vs. real Chrome, compare JA4 / nDPI / Zeek,
    scripted active probes. This defines "stealth" as a measured number.
 3. **Client TLS** — BoringSSL Chrome profile, SNI/ECH handling, real-domain requirement.
@@ -49,6 +53,17 @@ Out of scope for now: invite/sharing UX, mobile apps, GUI, the public paid netwo
 7. **Hardening** — fuzzing, rekeying, replay window for datagram carriers, optional
    PQ hybrid, signed/reproducible releases, external review.
 8. **Windows client** (Wintun), then optional mobile.
+
+## Data path results (Linux x86_64, loopback, release build)
+
+| | |
+|---|---|
+| Client + TUI binary | 2.3 MB (`--no-default-features` server build: 1.4 MB) |
+| Idle RSS | server 5.4 MB, client 5.7 MB |
+| Download through SOCKS5 + tunnel, 1 stream (`curl`) | ~250 MB/s (~2 Gbit/s), loopback and no TLS |
+
+Loopback numbers: real links are bound by the network and Cloudflare, not by veil's CPU
+cost. Not yet measured on a Pi, over `wss`, or through Cloudflare Tunnel.
 
 ## Spike results (this repo, Linux x86_64, loopback, no TLS/TUN yet)
 

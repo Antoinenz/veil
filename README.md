@@ -1,5 +1,7 @@
 # veil
 
+> **Rust rewrite in progress:** a SOCKS5-over-WebSocket client with a terminal UI works today. See the [Rust quick start](docs/guide/rust-quickstart.md) and the [roadmap](docs/roadmap.md). The Go code below is the older design.
+
 > **Status: early scaffolding (M0).** Not yet usable, not yet secure. Do not use for
 > anything real. See [ROADMAP](#roadmap).
 
