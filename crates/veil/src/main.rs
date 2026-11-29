@@ -13,7 +13,7 @@ fn args_all(args: &[String], name: &str) -> Vec<String> {
         .collect()
 }
 
-const USAGE: &str = "veil: a VPN that hides in a WebSocket
+const USAGE: &str = "veil: a VPN that uses whichever transport is fastest or available
 
 usage:
   veil [tui]                          interactive client (settings and status)
