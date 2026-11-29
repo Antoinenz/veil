@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/veil-proto", "crates/veil"]
+members = ["crates/veil-proto", "crates/veil", "crates/veil-harness"]
 
 [workspace.package]
 version = "0.1.0"
