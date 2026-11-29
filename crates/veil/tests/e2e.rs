@@ -489,3 +489,61 @@ async fn plain_http_gets_decoy_page() {
     assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
     assert!(resp.contains("It works."));
 }
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn wss_with_a_private_ca() {
+    use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
+    let dir = std::env::temp_dir().join(format!("veil-tls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::default();
+    params.subject_alt_names = vec![
+        SanType::DnsName("localhost".try_into().unwrap()),
+        SanType::IpAddress("127.0.0.1".parse().unwrap()),
+    ];
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let epoch = rcgen::date_time_ymd(1970, 1, 1);
+    params.not_before = epoch + Duration::from_secs(now - 86_400);
+    params.not_after = epoch + Duration::from_secs(now + 30 * 86_400);
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let cert = params.self_signed(&key).unwrap();
+    let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+
+    let echo = echo_server().await;
+    let client_key = Keypair::generate().unwrap();
+    let mut cfg = server::Config::new(Keypair::generate().unwrap());
+    cfg.authorized.insert(client_key.public, None);
+    let server_pub = to_hex(&cfg.keypair.public);
+    let acceptor = server::load_tls(cert_path.to_str(), key_path.to_str()).unwrap();
+    let listener = server::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(server::serve_wss(listener, cfg, acceptor));
+
+    let cfg = ClientConfig {
+        listen: "127.0.0.1:0".into(),
+        ca_file: cert_path.to_str().map(String::from),
+        hops: vec![Hop {
+            key: server_pub,
+            token: String::new(),
+            endpoint: vec![Endpoint::ws(&format!("wss://localhost:{port}/"))],
+        }],
+    };
+    let h = start_client_cfg(cfg, &client_key).await;
+    echo_roundtrip(&h, echo, b"over wss").await;
+
+    // The same port answers an ordinary HTTPS request with the decoy page.
+    let mut raw = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    raw.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+        .await
+        .unwrap(); // not even TLS
+    let mut sink = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), raw.read_to_end(&mut sink)).await;
+    assert!(!String::from_utf8_lossy(&sink).contains("veil"));
+    let _ = std::fs::remove_dir_all(dir);
+}

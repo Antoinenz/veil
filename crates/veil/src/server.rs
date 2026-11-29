@@ -15,7 +15,14 @@ use crate::{
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
-use tokio::net::{TcpListener, TcpStream};
+use std::{
+    pin::Pin,
+    task::{Context as TaskContext, Poll},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::{TcpListener, TcpStream},
+};
 use tokio_tungstenite::{
     accept_hdr_async,
     tungstenite::{
@@ -91,7 +98,10 @@ async fn authorize(cfg: &Config, key: &Key) -> Option<Option<String>> {
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ListenKind {
+    /// Plain WebSocket; put TLS in front (Cloudflare Tunnel, a reverse proxy).
     Ws,
+    /// WebSocket over TLS, terminated here with your own certificate.
+    Wss,
     Tcp,
 }
 
@@ -99,6 +109,12 @@ pub enum ListenKind {
 pub struct Listen {
     pub transport: ListenKind,
     pub addr: String,
+    /// PEM certificate chain (transport `wss`).
+    #[serde(default)]
+    pub cert: Option<String>,
+    /// PEM private key (transport `wss`).
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
 /// `server.toml`. See `docs/guide/server.md`.
@@ -149,6 +165,8 @@ impl ServerFile {
             vec![Listen {
                 transport: ListenKind::Ws,
                 addr: "127.0.0.1:8080".into(),
+                cert: None,
+                key: None,
             }]
         } else {
             self.listen
@@ -188,17 +206,79 @@ pub async fn serve_tcp(listener: TcpListener, cfg: Config) -> Result<(), BoxErro
     }
 }
 
-/// Serve every listener until one fails.
+/// TLS acceptor for `wss` listeners.
+#[cfg(feature = "tls")]
+pub type Acceptor = tokio_rustls::TlsAcceptor;
+#[cfg(not(feature = "tls"))]
+pub type Acceptor = std::convert::Infallible;
+
+/// Build a TLS acceptor from PEM files. ALPN is `http/1.1` only: this port speaks
+/// WebSocket, and Chrome uses HTTP/1.1 for WebSocket connections.
+#[cfg(feature = "tls")]
+pub fn load_tls(cert: Option<&str>, key: Option<&str>) -> Result<Acceptor, BoxError> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    let cert = cert.ok_or("wss listener needs `cert`")?;
+    let key = key.ok_or("wss listener needs `key`")?;
+    let chain: Vec<CertificateDer> =
+        CertificateDer::pem_file_iter(cert)?.collect::<Result<_, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(key)?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)?;
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))
+}
+
+#[cfg(not(feature = "tls"))]
+pub fn load_tls(_cert: Option<&str>, _key: Option<&str>) -> Result<Acceptor, BoxError> {
+    Err("this build has no TLS support (feature `tls`)".into())
+}
+
+/// Serve WebSocket over TLS.
+#[cfg(feature = "tls")]
+pub async fn serve_wss(
+    listener: TcpListener,
+    cfg: Config,
+    acceptor: Acceptor,
+) -> Result<(), BoxError> {
+    let cfg = Arc::new(cfg);
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let (cfg, acceptor) = (cfg.clone(), acceptor.clone());
+        tokio::spawn(async move {
+            if let Ok(tls) = acceptor.accept(stream).await {
+                let _ = front_door(tls, cfg).await;
+            }
+        });
+    }
+}
+
+/// Serve every listener until one fails. `wss` listeners need an acceptor.
 pub async fn serve_all(
-    listeners: Vec<(ListenKind, TcpListener)>,
+    listeners: Vec<(ListenKind, TcpListener, Option<Acceptor>)>,
     cfg: Config,
 ) -> Result<(), BoxError> {
     let mut set = tokio::task::JoinSet::new();
-    for (kind, l) in listeners {
+    for (kind, l, acceptor) in listeners {
         let cfg = cfg.clone();
         match kind {
             ListenKind::Ws => set.spawn(serve(l, cfg)),
             ListenKind::Tcp => set.spawn(serve_tcp(l, cfg)),
+            ListenKind::Wss => {
+                #[cfg(feature = "tls")]
+                {
+                    let acceptor = acceptor.ok_or("wss listener without TLS config")?;
+                    set.spawn(serve_wss(l, cfg, acceptor))
+                }
+                #[cfg(not(feature = "tls"))]
+                {
+                    let _ = (acceptor, l, cfg);
+                    return Err("this build has no TLS support (feature `tls`)".into());
+                }
+            }
         };
     }
     match set.join_next().await {
@@ -223,32 +303,36 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Peek at the request head without consuming it. Anything that is not a
+/// Read the request head (up to the blank line). Anything that is not a
 /// WebSocket upgrade (a browser, a scanner, a health check) gets the decoy page
 /// rather than a dropped connection, which would be a tell.
-async fn is_upgrade(stream: &TcpStream) -> bool {
-    let mut buf = [0u8; 8192];
-    let peek = async {
+async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Vec<u8>> {
+    let read = async {
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 2048];
         loop {
-            let n = stream.peek(&mut buf).await.ok()?;
+            let n = stream.read(&mut chunk).await.ok()?;
             if n == 0 {
                 return None;
             }
-            if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") || n == buf.len() {
-                return Some(n);
+            head.extend_from_slice(&chunk[..n]);
+            if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() >= 8192 {
+                return Some(head);
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    let Ok(Some(n)) = tokio::time::timeout(Duration::from_secs(10), peek).await else {
-        return false;
-    };
-    let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn is_upgrade(head: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(head).to_ascii_lowercase();
     head.starts_with("get ") && head.contains("\nupgrade: websocket")
 }
 
-async fn send_decoy(mut stream: TcpStream) {
-    use tokio::io::AsyncWriteExt;
+async fn send_decoy<S: AsyncWrite + Unpin>(mut stream: S) {
     let body = "<!doctype html><title>Welcome</title><h1>It works.</h1>";
     let resp = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -258,12 +342,71 @@ async fn send_decoy(mut stream: TcpStream) {
     let _ = stream.shutdown().await;
 }
 
+/// A stream that first replays bytes already read from it.
+struct Replay<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Replay<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let n = (self.prefix.len() - self.pos).min(buf.remaining());
+            let start = self.pos;
+            buf.put_slice(&self.prefix[start..start + n]);
+            self.pos += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Replay<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 async fn handle_ws(stream: TcpStream, cfg: Arc<Config>) -> Result<(), BoxError> {
     stream.set_nodelay(true)?;
-    if !is_upgrade(&stream).await {
+    front_door(stream, cfg).await
+}
+
+/// HTTP front door shared by `ws` and `wss`: decoy for anything but a valid upgrade.
+async fn front_door<S>(mut stream: S, cfg: Arc<Config>) -> Result<(), BoxError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(head) = read_head(&mut stream).await else {
+        return Ok(());
+    };
+    if !is_upgrade(&head) {
         send_decoy(stream).await;
         return Ok(());
     }
+    let stream = Replay {
+        prefix: head,
+        pos: 0,
+        inner: stream,
+    };
     let token = cfg.token.clone();
     #[allow(clippy::result_large_err)] // signature fixed by tungstenite
     let gate = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {

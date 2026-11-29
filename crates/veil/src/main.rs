@@ -61,13 +61,21 @@ async fn main() -> Result<(), BoxError> {
                 let listen = vec![server::Listen {
                     transport: server::ListenKind::Ws,
                     addr: arg(&args, "--listen").unwrap_or_else(|| "127.0.0.1:8080".into()),
+                    cert: None,
+                    key: None,
                 }];
                 (cfg, listen)
             };
             let mut listeners = Vec::new();
             for l in &listen {
                 eprintln!("listening on {} ({:?})", l.addr, l.transport);
-                listeners.push((l.transport, server::bind(&l.addr).await?));
+                let acceptor = match l.transport {
+                    server::ListenKind::Wss => {
+                        Some(server::load_tls(l.cert.as_deref(), l.key.as_deref())?)
+                    }
+                    _ => None,
+                };
+                listeners.push((l.transport, server::bind(&l.addr).await?, acceptor));
             }
             eprintln!(
                 "veil server public key {}; {} enrolled client(s)",
