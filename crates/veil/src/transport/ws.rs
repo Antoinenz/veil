@@ -1,7 +1,7 @@
 //! WebSocket carrier.
 
 use super::{BoxedStream, Carrier};
-use crate::{BoxError, AUTH_HEADER};
+use crate::{BoxError, AUTH_HEADER, ENROLL_HEADER};
 use futures_util::{future::ready, SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::{
@@ -60,13 +60,23 @@ fn connector(_ca_file: Option<&str>) -> Result<Option<Connector>, BoxError> {
     Ok(None)
 }
 
+/// Per-connection options for a WebSocket dial.
+#[derive(Clone, Copy, Default)]
+pub struct DialOpts<'a> {
+    /// Value for the `x-veil-auth` header (empty for none).
+    pub token: &'a str,
+    /// One-time invite code for the `x-veil-enroll` header.
+    pub enroll: Option<&'a str>,
+    /// Extra trusted CA certificates (PEM).
+    pub ca_file: Option<&'a str>,
+}
+
 /// Open a WebSocket to `url` (TLS is added for `wss://`). `connect` is called
 /// with `(host, port)` to obtain the underlying stream, so the caller decides
 /// whether it is a direct socket or another hop.
 pub async fn dial<F, Fut>(
     url: &str,
-    token: &str,
-    ca_file: Option<&str>,
+    opts: &DialOpts<'_>,
     direct: bool,
     connect: F,
 ) -> Result<Carrier, BoxError>
@@ -77,18 +87,21 @@ where
     // Direct wss:// is the one connection a network can see: make it look like Chrome.
     #[cfg(feature = "chrome")]
     if direct && url.starts_with("wss://") {
-        return super::chrome::dial(url, token, ca_file).await;
+        return super::chrome::dial(url, opts).await;
     }
     let _ = direct;
     let mut req = url.into_client_request()?;
-    if !token.is_empty() {
-        req.headers_mut().insert(AUTH_HEADER, token.parse()?);
+    if !opts.token.is_empty() {
+        req.headers_mut().insert(AUTH_HEADER, opts.token.parse()?);
+    }
+    if let Some(code) = opts.enroll {
+        req.headers_mut().insert(ENROLL_HEADER, code.parse()?);
     }
     let uri = req.uri().clone();
     let tls = uri.scheme_str() == Some("wss");
     let host = uri.host().ok_or("url has no host")?.to_owned();
     let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
     let stream = connect(host, port).await?;
-    let (ws, _) = client_async_tls_with_config(req, stream, None, connector(ca_file)?).await?;
+    let (ws, _) = client_async_tls_with_config(req, stream, None, connector(opts.ca_file)?).await?;
     Ok(carrier(ws))
 }

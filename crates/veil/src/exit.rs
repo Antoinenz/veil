@@ -1,22 +1,108 @@
 //! Exits: where a server's outbound connections actually leave from.
 //!
-//! - `direct`: this machine connects to the destination itself.
-//! - `socks`: through an existing SOCKS5 proxy.
-//! - `ssh`: through a **web host that cannot run veil**. veil keeps one SSH
-//!   connection (`ssh -D`) to it alive and sends traffic out through it, so
-//!   sites see the web host's address. The key only needs port-forwarding rights.
+//! One server (one domain) can offer several exits, and each connection a client
+//! opens says which one it wants, so switching exit is instant and needs no new
+//! connection:
 //!
-//! A server can define several named exits and pick one per enrolled client, so
-//! a machine that can run veil can still do its own thing (direct exit for some
-//! devices, the web host for others).
+//! - `direct`: this machine connects to the destination itself. Name it for what
+//!   it is: on a home server it is the home internet connection, and with
+//!   `allow_lan = true` it also reaches the home LAN.
+//! - `socks`: through an existing SOCKS5 proxy.
+//! - `ssh`: through a **web host that cannot run veil** (`ssh -D`); sites see the
+//!   web host's address.
+//! - `veil`: through **another veil server** (a VPS, a friend's box). This server
+//!   becomes a client of that one and keeps the session up.
+//!
+//! Every exit has a [`Policy`] that stops clients using it to reach the exit
+//! machine's own services: loopback and link-local addresses (cloud metadata) are
+//! always refused, and private LAN ranges are refused unless `allow_lan` is set.
 
-use crate::{mux::Target, socks};
+use crate::{
+    client,
+    config::{ClientConfig, Endpoint, Hop},
+    mux::{Mux, OpenError, Target},
+    socks,
+    transport::BoxedStream,
+};
 use serde::Deserialize;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{net::TcpStream, process::Command, sync::watch, task::JoinHandle};
+use veil_proto::Keypair;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
-const SSH_READY_WAIT: Duration = Duration::from_secs(10);
+const READY_WAIT: Duration = Duration::from_secs(10);
+
+// ---- policy ----------------------------------------------------------------
+
+/// What an exit may be used to reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Policy {
+    /// Allow private LAN addresses (10/8, 172.16/12, 192.168/16, CGNAT, IPv6 ULA).
+    pub allow_lan: bool,
+    /// Allow loopback (the exit machine's own services). Dangerous; off by default.
+    pub allow_loopback: bool,
+}
+
+fn unmap(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+impl Policy {
+    pub fn permissive() -> Self {
+        Self {
+            allow_lan: true,
+            allow_loopback: true,
+        }
+    }
+
+    pub fn allows_ip(&self, ip: IpAddr) -> bool {
+        let ip = unmap(ip);
+        if ip.is_unspecified() || ip.is_multicast() {
+            return false;
+        }
+        if ip.is_loopback() {
+            return self.allow_loopback;
+        }
+        let (link_local, private) = match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                (
+                    v4.is_link_local() || v4.is_broadcast(),
+                    v4.is_private() || (o[0] == 100 && (o[1] & 0xc0) == 64), // 100.64/10
+                )
+            }
+            IpAddr::V6(v6) => {
+                let s = v6.segments();
+                ((s[0] & 0xffc0) == 0xfe80, (s[0] & 0xfe00) == 0xfc00)
+            }
+        };
+        if link_local {
+            return false; // includes the cloud metadata address 169.254.169.254
+        }
+        !private || self.allow_lan
+    }
+
+    /// Checks what can be checked before dialling: literal IPs and `localhost`.
+    pub fn allows_target(&self, t: &Target) -> bool {
+        match t {
+            Target::Ip(ip, _) => self.allows_ip(*ip),
+            Target::Domain(d, _) => {
+                let d = d.trim_end_matches('.').to_ascii_lowercase();
+                self.allow_loopback || !(d == "localhost" || d.ends_with(".localhost"))
+            }
+        }
+    }
+}
+
+// ---- configuration ---------------------------------------------------------
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -38,111 +124,314 @@ pub enum ExitSpec {
         #[serde(default)]
         command: Option<String>,
     },
+    /// Another veil server. This server's own key is used as the client identity,
+    /// so add its public key to the other server's authorized list (or use `enroll`).
+    Veil {
+        url: String,
+        /// The other server's public key (hex).
+        key: String,
+        #[serde(default)]
+        token: String,
+        /// One-time invite code from `veil server invite` on the other server.
+        #[serde(default)]
+        enroll: Option<String>,
+        /// Which of *its* exits to use (its default if absent).
+        #[serde(default)]
+        exit: Option<String>,
+        #[serde(default)]
+        ca_file: Option<String>,
+    },
 }
 
-pub enum Exit {
+/// One `[exit.NAME]` table.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ExitConfig {
+    #[serde(flatten)]
+    pub spec: ExitSpec,
+    /// Let clients reach private LAN addresses through this exit (a "home LAN" exit).
+    #[serde(default)]
+    pub allow_lan: bool,
+    /// Let clients reach the exit machine's own loopback services. Dangerous.
+    #[serde(default)]
+    pub allow_loopback: bool,
+}
+
+// ---- exits -----------------------------------------------------------------
+
+enum Kind {
     Direct,
     Socks(String),
     Ssh(SshExit),
+    Veil(VeilExit),
+}
+
+pub struct Exit {
+    kind: Kind,
+    pub policy: Policy,
+}
+
+fn denied() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "destination not allowed by this exit",
+    )
 }
 
 impl Exit {
-    pub fn from_spec(spec: &ExitSpec) -> std::io::Result<Self> {
-        Ok(match spec {
-            ExitSpec::Direct => Exit::Direct,
-            ExitSpec::Socks { addr } => Exit::Socks(addr.clone()),
+    /// Connect from this machine, with no restrictions (tests and trusted setups).
+    pub fn direct_permissive() -> Self {
+        Self {
+            kind: Kind::Direct,
+            policy: Policy::permissive(),
+        }
+    }
+
+    /// Through a SOCKS5 proxy, with no restrictions.
+    pub fn socks(addr: impl Into<String>) -> Self {
+        Self {
+            kind: Kind::Socks(addr.into()),
+            policy: Policy::permissive(),
+        }
+    }
+
+    /// Needs the tokio runtime (ssh and veil exits spawn supervisors).
+    pub fn from_config(cfg: &ExitConfig, keypair: &Keypair) -> Result<Self, String> {
+        let policy = Policy {
+            allow_lan: cfg.allow_lan,
+            allow_loopback: cfg.allow_loopback,
+        };
+        let kind = match &cfg.spec {
+            ExitSpec::Direct => Kind::Direct,
+            ExitSpec::Socks { addr } => Kind::Socks(addr.clone()),
             ExitSpec::Ssh {
                 destination,
                 port,
                 identity,
                 command,
-            } => Exit::Ssh(SshExit::spawn(
+            } => Kind::Ssh(SshExit::spawn(
                 destination.clone(),
                 *port,
                 identity.clone(),
                 command.clone(),
-            )?),
-        })
+            )),
+            ExitSpec::Veil {
+                url,
+                key,
+                token,
+                enroll,
+                exit,
+                ca_file,
+            } => {
+                let route = ClientConfig {
+                    listen: "127.0.0.1:0".into(),
+                    hops: vec![Hop {
+                        key: key.clone(),
+                        token: token.clone(),
+                        enroll: enroll.clone(),
+                        exit: None,
+                        endpoint: vec![Endpoint::ws(url)],
+                    }],
+                    ca_file: ca_file.clone(),
+                    exit: None,
+                };
+                route.validate()?;
+                Kind::Veil(VeilExit::spawn(route, keypair.clone(), exit.clone()))
+            }
+        };
+        Ok(Self { kind, policy })
     }
 
-    pub async fn dial(&self, target: &Target) -> std::io::Result<TcpStream> {
+    pub async fn dial(&self, target: &Target) -> std::io::Result<BoxedStream> {
+        if !self.policy.allows_target(target) {
+            return Err(denied());
+        }
         let fut = async {
-            match self {
-                Exit::Direct => match target {
-                    Target::Domain(d, p) => TcpStream::connect((d.as_str(), *p)).await,
-                    Target::Ip(ip, p) => TcpStream::connect((*ip, *p)).await,
-                },
-                Exit::Socks(addr) => socks::connect_via(addr, target).await,
-                Exit::Ssh(ssh) => {
+            match &self.kind {
+                Kind::Direct => self.dial_direct(target).await,
+                Kind::Socks(addr) => boxed(socks::connect_via(addr, target).await?),
+                Kind::Ssh(ssh) => {
                     let addr = ssh.wait_ready().await?;
-                    socks::connect_via(&addr, target).await
+                    boxed(socks::connect_via(&addr, target).await?)
                 }
+                Kind::Veil(v) => v.dial(target).await,
             }
         };
         tokio::time::timeout(DIAL_TIMEOUT, fut)
             .await
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
     }
+
+    /// Resolve here and connect to the first allowed address, so a name that
+    /// points at a LAN or loopback address cannot get around the policy.
+    async fn dial_direct(&self, target: &Target) -> std::io::Result<BoxedStream> {
+        let addrs: Vec<SocketAddr> = match target {
+            Target::Ip(ip, p) => vec![SocketAddr::new(*ip, *p)],
+            Target::Domain(d, p) => tokio::net::lookup_host((d.as_str(), *p)).await?.collect(),
+        };
+        let allowed: Vec<SocketAddr> = addrs
+            .into_iter()
+            .filter(|a| self.policy.allows_ip(a.ip()))
+            .collect();
+        if allowed.is_empty() {
+            return Err(denied());
+        }
+        let mut last = None;
+        for a in allowed {
+            match TcpStream::connect(a).await {
+                Ok(s) => return boxed(s),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound)))
+    }
 }
 
-/// The set of exits a server offers.
+fn boxed(s: TcpStream) -> std::io::Result<BoxedStream> {
+    s.set_nodelay(true)?;
+    Ok(Box::new(s))
+}
+
+/// The set of exits a server offers, in a stable order (the default first).
 #[derive(Clone)]
 pub struct Exits {
-    default: Arc<Exit>,
-    named: HashMap<String, Arc<Exit>>,
+    list: Vec<(String, Arc<Exit>)>,
 }
 
 impl Exits {
+    /// One unrestricted direct exit named `direct` (tests, trusted setups).
     pub fn direct() -> Self {
-        Self {
-            default: Arc::new(Exit::Direct),
-            named: HashMap::new(),
-        }
+        Self::only(Exit::direct_permissive())
     }
 
-    /// A single exit used for everyone.
+    /// A single exit, named `default`, for everyone.
     pub fn only(exit: Exit) -> Self {
         Self {
-            default: Arc::new(exit),
-            named: HashMap::new(),
+            list: vec![("default".into(), Arc::new(exit))],
         }
     }
 
-    pub fn build(specs: &HashMap<String, ExitSpec>, default: Option<&str>) -> Result<Self, String> {
-        let mut named = HashMap::new();
-        for (name, spec) in specs {
-            named.insert(
+    /// Build from `[exit.*]` tables. With none configured there is one safe
+    /// direct exit named `direct`. `default` names the exit clients get when they
+    /// do not ask for one.
+    pub fn build(
+        specs: &BTreeMap<String, ExitConfig>,
+        default: Option<&str>,
+        keypair: &Keypair,
+    ) -> Result<Self, String> {
+        let mut list: Vec<(String, Arc<Exit>)> = Vec::new();
+        if specs.is_empty() {
+            list.push((
+                "direct".into(),
+                Arc::new(Exit {
+                    kind: Kind::Direct,
+                    policy: Policy::default(),
+                }),
+            ));
+        }
+        for (name, cfg) in specs {
+            if name.is_empty()
+                || name.len() > 64
+                || name.contains(|c: char| c.is_whitespace() || c == ',' || c == '=')
+            {
+                return Err(format!(
+                    "exit name {name:?} must be 1 to 64 characters without spaces, commas or '='"
+                ));
+            }
+            list.push((
                 name.clone(),
-                Arc::new(Exit::from_spec(spec).map_err(|e| format!("exit {name}: {e}"))?),
-            );
+                Arc::new(Exit::from_config(cfg, keypair).map_err(|e| format!("exit {name}: {e}"))?),
+            ));
         }
-        let default = match default {
-            None | Some("direct") => Arc::new(Exit::Direct),
-            Some(n) => named
-                .get(n)
-                .cloned()
-                .ok_or_else(|| format!("default_exit {n:?} is not defined"))?,
-        };
-        Ok(Self { default, named })
+        if let Some(d) = default {
+            let i = list
+                .iter()
+                .position(|(n, _)| n == d)
+                .ok_or_else(|| format!("default_exit {d:?} is not defined"))?;
+            let item = list.remove(i);
+            list.insert(0, item);
+        }
+        Ok(Self { list })
     }
 
-    /// The exit for a client that asked for `name` (or the default).
-    pub fn pick(&self, name: Option<&str>) -> Arc<Exit> {
-        match name {
-            None => self.default.clone(),
-            Some("direct") => Arc::new(Exit::Direct),
-            Some(n) => self
-                .named
-                .get(n)
-                .cloned()
-                .unwrap_or_else(|| self.default.clone()),
-        }
+    pub fn names(&self) -> Vec<String> {
+        self.list.iter().map(|(n, _)| n.clone()).collect()
     }
 
     pub fn has(&self, name: &str) -> bool {
-        name == "direct" || self.named.contains_key(name)
+        self.list.iter().any(|(n, _)| n == name)
+    }
+
+    /// The exits a client may use, default first: all of them, or only those in `allowed`
+    /// (in the order listed). Unknown names in `allowed` are dropped.
+    pub fn names_for(&self, allowed: Option<&[String]>) -> Vec<String> {
+        match allowed {
+            None => self.names(),
+            Some(list) => list.iter().filter(|n| self.has(n)).cloned().collect(),
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<Exit>> {
+        self.list
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, e)| e.clone())
     }
 }
+
+// ---- veil exit -------------------------------------------------------------
+
+/// A supervised session to another veil server.
+pub struct VeilExit {
+    mux: watch::Receiver<Option<Mux>>,
+    remote_exit: Option<String>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for VeilExit {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl VeilExit {
+    fn spawn(route: ClientConfig, keypair: Keypair, remote_exit: Option<String>) -> Self {
+        let (mux, task) = client::keep_route(route, keypair);
+        Self {
+            mux,
+            remote_exit,
+            task,
+        }
+    }
+
+    async fn dial(&self, target: &Target) -> std::io::Result<BoxedStream> {
+        let mut rx = self.mux.clone();
+        let mux = tokio::time::timeout(READY_WAIT, rx.wait_for(|m| m.is_some()))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, "veil exit is down")
+            })?
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?
+            .clone()
+            .expect("checked by wait_for");
+        let stream = mux
+            .open(target, self.remote_exit.as_deref())
+            .await
+            .map_err(|e| {
+                use std::io::ErrorKind::*;
+                let kind = match e {
+                    OpenError::Refused => ConnectionRefused,
+                    OpenError::Timeout => TimedOut,
+                    OpenError::Unreachable => HostUnreachable,
+                    OpenError::Forbidden => PermissionDenied,
+                    _ => Other,
+                };
+                std::io::Error::new(kind, e.to_string())
+            })?;
+        Ok(Box::new(stream))
+    }
+}
+
+// ---- ssh exit --------------------------------------------------------------
 
 /// A supervised `ssh -D` tunnel.
 pub struct SshExit {
@@ -206,7 +495,7 @@ impl SshExit {
         port: Option<u16>,
         identity: Option<String>,
         command: Option<String>,
-    ) -> std::io::Result<Self> {
+    ) -> Self {
         let (tx, rx) = watch::channel(None);
         let task = tokio::spawn(async move {
             let program = command.unwrap_or_else(|| "ssh".into());
@@ -266,12 +555,12 @@ impl SshExit {
                 delay = (delay * 2).min(Duration::from_secs(30));
             }
         });
-        Ok(Self { ready: rx, task })
+        Self { ready: rx, task }
     }
 
     async fn wait_ready(&self) -> std::io::Result<String> {
         let mut rx = self.ready.clone();
-        let v = tokio::time::timeout(SSH_READY_WAIT, rx.wait_for(|v| v.is_some()))
+        let v = tokio::time::timeout(READY_WAIT, rx.wait_for(|v| v.is_some()))
             .await
             .map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, "ssh exit is down")
@@ -297,18 +586,65 @@ mod tests {
     }
 
     #[test]
-    fn specs_parse_from_toml() {
-        let specs: HashMap<String, ExitSpec> = toml::from_str(
-            "[a]\nkind = \"socks\"\naddr = \"1.2.3.4:1080\"\n[b]\nkind = \"ssh\"\ndestination = \"u@h\"\n[c]\nkind = \"direct\"\n",
+    fn exit_tables_parse_with_policy_flags() {
+        let specs: BTreeMap<String, ExitConfig> = toml::from_str(
+            "[home]\nkind = \"direct\"\nallow_lan = true\n[web]\nkind = \"ssh\"\ndestination = \"u@h\"\n[a]\nkind = \"socks\"\naddr = \"1.2.3.4:1080\"\n[vps]\nkind = \"veil\"\nurl = \"wss://v.example/\"\nkey = \"ab\"\nexit = \"internet\"\n",
         )
         .unwrap();
+        assert_eq!(specs["home"].spec, ExitSpec::Direct);
+        assert!(specs["home"].allow_lan && !specs["home"].allow_loopback);
+        assert!(matches!(specs["web"].spec, ExitSpec::Ssh { .. }));
+        assert!(!specs["web"].allow_lan);
         assert_eq!(
-            specs["a"],
+            specs["a"].spec,
             ExitSpec::Socks {
                 addr: "1.2.3.4:1080".into()
             }
         );
-        assert!(matches!(specs["b"], ExitSpec::Ssh { .. }));
-        assert_eq!(specs["c"], ExitSpec::Direct);
+        assert!(
+            matches!(&specs["vps"].spec, ExitSpec::Veil { exit: Some(e), .. } if e == "internet")
+        );
+    }
+
+    #[test]
+    fn policy_blocks_the_exit_machines_own_network_by_default() {
+        let p = Policy::default();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for blocked in [
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "10.1.2.3",
+            "172.16.0.9",
+            "192.168.1.114",
+            "100.64.1.1",
+            "169.254.169.254",
+            "fe80::1",
+            "fd00::5",
+            "224.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!p.allows_ip(ip(blocked)), "{blocked} should be blocked");
+        }
+        for ok in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "2606:4700::1111",
+            "172.32.0.1",
+            "100.128.0.1",
+        ] {
+            assert!(p.allows_ip(ip(ok)), "{ok} should be allowed");
+        }
+        let lan = Policy {
+            allow_lan: true,
+            allow_loopback: false,
+        };
+        assert!(lan.allows_ip(ip("192.168.1.50")) && lan.allows_ip(ip("fd00::5")));
+        assert!(!lan.allows_ip(ip("127.0.0.1")) && !lan.allows_ip(ip("169.254.169.254")));
+        assert!(!p.allows_target(&Target::Domain("localhost".into(), 80)));
+        assert!(!p.allows_target(&Target::Domain("x.localhost.".into(), 80)));
+        assert!(p.allows_target(&Target::Domain("example.com".into(), 80)));
+        assert!(Policy::permissive().allows_ip(ip("127.0.0.1")));
     }
 }

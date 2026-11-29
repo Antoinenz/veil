@@ -48,7 +48,8 @@ pub type BoxedStream = Box<dyn Duplex>;
 #[derive(Clone)]
 pub enum Underlay {
     Direct,
-    Via(Mux),
+    /// Through an established session, leaving its server by the named exit (its default if `None`).
+    Via(Mux, Option<String>),
 }
 
 impl Underlay {
@@ -59,13 +60,13 @@ impl Underlay {
                 s.set_nodelay(true)?;
                 Ok(Box::new(s))
             }
-            Underlay::Via(mux) => {
+            Underlay::Via(mux, exit) => {
                 let target = match host.parse::<std::net::IpAddr>() {
                     Ok(ip) => Target::Ip(ip, port),
                     Err(_) => Target::Domain(host.to_owned(), port),
                 };
                 let s = mux
-                    .open(&target)
+                    .open(&target, exit.as_deref())
                     .await
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
                 Ok(Box::new(s))

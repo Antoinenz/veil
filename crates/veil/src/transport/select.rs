@@ -43,6 +43,7 @@ pub struct Connected {
 async fn attempt(
     ep: Endpoint,
     token: String,
+    enroll: Option<String>,
     ca_file: Option<String>,
     underlay: Underlay,
     me: Keypair,
@@ -53,9 +54,16 @@ async fn attempt(
             TransportKind::Ws => {
                 let url = ep.url.as_deref().ok_or("ws endpoint needs a url")?;
                 let direct = matches!(underlay, Underlay::Direct);
-                ws::dial(url, &token, ca_file.as_deref(), direct, |h, p| async move {
-                    underlay.connect(&h, p).await
-                })
+                ws::dial(
+                    url,
+                    &ws::DialOpts {
+                        token: &token,
+                        enroll: enroll.as_deref(),
+                        ca_file: ca_file.as_deref(),
+                    },
+                    direct,
+                    |h, p| async move { underlay.connect(&h, p).await },
+                )
                 .await?
             }
             TransportKind::Tcp => {
@@ -92,16 +100,20 @@ pub async fn connect_hop(
     }
     let mut set = JoinSet::new();
     for (rank, idx) in order.into_iter().enumerate() {
-        let (ep, token, ca, underlay, me) = (
+        let (ep, token, enroll, ca, underlay, me) = (
             hop.endpoint[idx].clone(),
             hop.token.clone(),
+            hop.enroll.clone(),
             ca_file.map(String::from),
             underlay.clone(),
             me.clone(),
         );
         set.spawn(async move {
             tokio::time::sleep(STAGGER * rank as u32).await;
-            (idx, attempt(ep, token, ca, underlay, me, server_key).await)
+            (
+                idx,
+                attempt(ep, token, enroll, ca, underlay, me, server_key).await,
+            )
         });
     }
     let mut errors = Vec::new();

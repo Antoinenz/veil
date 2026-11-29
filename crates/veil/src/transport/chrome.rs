@@ -7,8 +7,8 @@
 //! The profile is a snapshot of one Chrome release and must be updated as Chrome
 //! changes; `scripts/stealth-compare.sh` measures how close it is.
 
-use super::Carrier;
-use crate::{BoxError, AUTH_HEADER};
+use super::{ws::DialOpts, Carrier};
+use crate::{BoxError, AUTH_HEADER, ENROLL_HEADER};
 use futures_util::{future::ready, SinkExt, StreamExt};
 use wreq::ws::message::Message;
 use wreq::{
@@ -73,9 +73,9 @@ fn emulation() -> Emulation {
     emu
 }
 
-pub async fn dial(url: &str, token: &str, ca_file: Option<&str>) -> Result<Carrier, BoxError> {
+pub async fn dial(url: &str, opts: &DialOpts<'_>) -> Result<Carrier, BoxError> {
     let mut builder = wreq::Client::builder();
-    if let Some(f) = ca_file {
+    if let Some(f) = opts.ca_file {
         // System roots plus the extra CA, as for the rustls path.
         let store = wreq::tls::trust::CertStore::builder()
             .set_default_paths()
@@ -95,8 +95,11 @@ pub async fn dial(url: &str, token: &str, ca_file: Option<&str>) -> Result<Carri
         .websocket(url)
         .emulation(emulation())
         .header("Origin", origin);
-    if !token.is_empty() {
-        req = req.header(AUTH_HEADER, token);
+    if !opts.token.is_empty() {
+        req = req.header(AUTH_HEADER, opts.token);
+    }
+    if let Some(code) = opts.enroll {
+        req = req.header(ENROLL_HEADER, code);
     }
     let ws = req.send().await?.into_websocket().await?;
 

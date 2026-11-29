@@ -41,6 +41,8 @@ const FIN: u8 = 5;
 const RST: u8 = 6;
 const PING: u8 = 7;
 const PONG: u8 = 8;
+/// Server to client, stream 0: the exits this client may use (default first).
+const EXITS: u8 = 9;
 
 /// Why an `OPEN` failed (carried in the `OPENED` reply).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +54,8 @@ pub enum OpenError {
     Unsupported = 5,
     /// No live session to the server.
     Disconnected = 6,
+    /// The exit is not offered to this client, or the destination is not allowed.
+    Forbidden = 7,
 }
 
 impl OpenError {
@@ -61,6 +65,8 @@ impl OpenError {
             3 => Self::Unreachable,
             4 => Self::Timeout,
             5 => Self::Unsupported,
+            6 => Self::Disconnected,
+            7 => Self::Forbidden,
             _ => Self::General,
         }
     }
@@ -75,6 +81,7 @@ impl std::fmt::Display for OpenError {
             Self::Timeout => "timed out",
             Self::Unsupported => "unsupported",
             Self::Disconnected => "not connected to the veil server",
+            Self::Forbidden => "not allowed",
         })
     }
 }
@@ -112,22 +119,26 @@ impl Target {
         v
     }
 
-    fn decode(b: &[u8]) -> Option<Self> {
+    /// Decode a target; returns it with the number of bytes it occupied.
+    fn decode(b: &[u8]) -> Option<(Self, usize)> {
         let (&atyp, rest) = b.split_first()?;
         let port = |r: &[u8]| Some(u16::from_be_bytes(r.get(..2)?.try_into().ok()?));
         match atyp {
             1 => {
                 let ip: [u8; 4] = rest.get(..4)?.try_into().ok()?;
-                Some(Target::Ip(ip.into(), port(&rest[4..])?))
+                Some((Target::Ip(ip.into(), port(&rest[4..])?), 1 + 4 + 2))
             }
             4 => {
                 let ip: [u8; 16] = rest.get(..16)?.try_into().ok()?;
-                Some(Target::Ip(ip.into(), port(&rest[16..])?))
+                Some((Target::Ip(ip.into(), port(&rest[16..])?), 1 + 16 + 2))
             }
             3 => {
                 let len = *rest.first()? as usize;
                 let name = std::str::from_utf8(rest.get(1..1 + len)?).ok()?;
-                Some(Target::Domain(name.to_owned(), port(&rest[1 + len..])?))
+                Some((
+                    Target::Domain(name.to_owned(), port(&rest[1 + len..])?),
+                    1 + 1 + len + 2,
+                ))
             }
             _ => None,
         }
@@ -155,6 +166,8 @@ pub struct Stats {
     pub rtt_us: AtomicU64,
     /// Total streams ever opened.
     pub total_streams: AtomicU64,
+    /// Exits the server offers this client, default first (set by the server's announcement).
+    pub exits: Mutex<Vec<String>>,
 }
 
 struct StreamState {
@@ -188,6 +201,8 @@ pub struct Mux {
 /// A stream the peer asked for. Dial the target, then `accept` or `reject`.
 pub struct Incoming {
     pub target: Target,
+    /// The exit the client asked for (the server's default for it if `None`).
+    pub exit: Option<String>,
     id: u32,
     mux: Mux,
     data_rx: mpsc::UnboundedReceiver<Vec<u8>>,
@@ -250,6 +265,16 @@ impl Mux {
         let _ = self.inner.out.send(f).await;
     }
 
+    /// Tell the peer which exits it may use (server side), default first.
+    pub async fn announce_exits(&self, names: &[String]) {
+        let mut payload = vec![names.len().min(255) as u8];
+        for n in names.iter().take(255) {
+            payload.push(n.len().min(255) as u8);
+            payload.extend_from_slice(&n.as_bytes()[..n.len().min(255)]);
+        }
+        self.send_frame(EXITS, 0, &payload).await;
+    }
+
     fn new_state(
         &self,
         id: u32,
@@ -276,12 +301,21 @@ impl Mux {
     }
 
     /// Ask the peer to connect to `target`. Resolves once it has (or hasn't).
-    pub async fn open(&self, target: &Target) -> Result<DuplexStream, OpenError> {
+    pub async fn open(
+        &self,
+        target: &Target,
+        exit: Option<&str>,
+    ) -> Result<DuplexStream, OpenError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (st, data_rx) = self.new_state(id)?;
         let (tx, rx) = oneshot::channel();
         *st.opened.lock().unwrap() = Some(tx);
-        self.send_frame(OPEN, id, &target.encode()).await;
+        let mut payload = target.encode();
+        if let Some(e) = exit {
+            payload.push(e.len().min(255) as u8);
+            payload.extend_from_slice(&e.as_bytes()[..e.len().min(255)]);
+        }
+        self.send_frame(OPEN, id, &payload).await;
         match tokio::time::timeout(OPEN_TIMEOUT, rx).await {
             Ok(Ok(Ok(()))) => Ok(self.attach(id, st, data_rx)),
             Ok(Ok(Err(e))) => {
@@ -412,11 +446,16 @@ impl Mux {
         let payload = &f[5..];
         match kind {
             OPEN => {
-                let Some(target) = Target::decode(payload) else {
+                let Some((target, used)) = Target::decode(payload) else {
                     self.send_frame(OPENED, id, &[OpenError::Unsupported as u8])
                         .await;
                     return;
                 };
+                // Optional trailing exit name: `len u8 | name`.
+                let exit = payload.get(used).and_then(|&n| {
+                    let name = payload.get(used + 1..used + 1 + n as usize)?;
+                    std::str::from_utf8(name).ok().map(String::from)
+                });
                 if self.state(id).is_some() {
                     return; // duplicate id: ignore
                 }
@@ -424,6 +463,7 @@ impl Mux {
                     Ok((_, data_rx)) => {
                         let _ = self.inner.incoming.send(Incoming {
                             target,
+                            exit,
                             id,
                             mux: self.clone(),
                             data_rx,
@@ -472,6 +512,19 @@ impl Mux {
                 }
             }
             RST => self.remove(id),
+            EXITS => {
+                // count u8, then `len u8 | name` each
+                let mut names = Vec::new();
+                let mut rest = payload.get(1..).unwrap_or(&[]);
+                while let Some((&n, tail)) = rest.split_first() {
+                    let Some(name) = tail.get(..n as usize) else {
+                        break;
+                    };
+                    names.push(String::from_utf8_lossy(name).into_owned());
+                    rest = &tail[n as usize..];
+                }
+                *self.inner.stats.exits.lock().unwrap() = names;
+            }
             PING => self.send_frame(PONG, 0, payload).await,
             PONG => {
                 if let Ok(b) = <[u8; 8]>::try_from(payload) {

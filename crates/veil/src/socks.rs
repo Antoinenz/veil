@@ -12,6 +12,7 @@ pub const REP_OK: u8 = 0;
 pub const REP_GENERAL: u8 = 1;
 pub const REP_NET_UNREACHABLE: u8 = 3;
 pub const REP_HOST_UNREACHABLE: u8 = 4;
+pub const REP_NOT_ALLOWED: u8 = 2;
 pub const REP_REFUSED: u8 = 5;
 pub const REP_TTL_EXPIRED: u8 = 6;
 pub const REP_CMD_UNSUPPORTED: u8 = 7;
@@ -50,9 +51,11 @@ async fn read_addr(s: &mut TcpStream, atyp: u8) -> std::io::Result<Target> {
     })
 }
 
-/// Server side of the SOCKS5 greeting + request. Returns the requested target;
-/// the caller must then call [`reply`].
-pub async fn accept(s: &mut TcpStream) -> std::io::Result<Target> {
+/// Server side of the SOCKS5 greeting + request. Returns the requested target and,
+/// if the client authenticated with a username, that username (veil uses it to name
+/// the exit: `socks5://rossi@127.0.0.1:1080`). The password is ignored. The caller
+/// must then call [`reply`].
+pub async fn accept(s: &mut TcpStream) -> std::io::Result<(Target, Option<String>)> {
     let mut head = [0u8; 2];
     s.read_exact(&mut head).await?;
     if head[0] != 5 {
@@ -60,11 +63,30 @@ pub async fn accept(s: &mut TcpStream) -> std::io::Result<Target> {
     }
     let mut methods = vec![0u8; head[1] as usize];
     s.read_exact(&mut methods).await?;
-    if !methods.contains(&0) {
+    let mut user = None;
+    if methods.contains(&2) {
+        // Username/password (RFC 1929): the username picks the exit.
+        s.write_all(&[5, 2]).await?;
+        let ver = s.read_u8().await?;
+        if ver != 1 {
+            return Err(bad("bad auth version"));
+        }
+        let ulen = s.read_u8().await? as usize;
+        let mut u = vec![0u8; ulen];
+        s.read_exact(&mut u).await?;
+        let plen = s.read_u8().await? as usize;
+        let mut p = vec![0u8; plen];
+        s.read_exact(&mut p).await?;
+        s.write_all(&[1, 0]).await?;
+        if !u.is_empty() {
+            user = Some(String::from_utf8_lossy(&u).into_owned());
+        }
+    } else if methods.contains(&0) {
+        s.write_all(&[5, 0]).await?;
+    } else {
         s.write_all(&[5, 0xff]).await?;
         return Err(bad("no acceptable auth method"));
     }
-    s.write_all(&[5, 0]).await?;
     let mut req = [0u8; 4];
     s.read_exact(&mut req).await?;
     if req[0] != 5 {
@@ -74,7 +96,7 @@ pub async fn accept(s: &mut TcpStream) -> std::io::Result<Target> {
         reply(s, REP_CMD_UNSUPPORTED).await?;
         return Err(bad("only CONNECT is supported"));
     }
-    read_addr(s, req[3]).await
+    Ok((read_addr(s, req[3]).await?, user))
 }
 
 pub async fn reply(s: &mut TcpStream, code: u8) -> std::io::Result<()> {
