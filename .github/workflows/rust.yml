@@ -13,33 +13,36 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      # The Chrome-profile client (BoringSSL) end to end over wss.
+      - run: cargo test -p veil --features chrome --test e2e
 
-  build:
+  # Client with the terminal UI and the Chrome-grade TLS fingerprint.
+  client:
     needs: test
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: macos-latest # Apple silicon
             name: veil-macos-arm64
             bin: target/release/veil
-          - os: ubuntu-latest
+          - os: ubuntu-22.04 # old glibc: runs on Raspberry Pi OS and most distros
             name: veil-linux-x86_64
-            target: x86_64-unknown-linux-musl # static: runs on any distro
-            bin: target/x86_64-unknown-linux-musl/release/veil
-          - os: ubuntu-24.04-arm
+            bin: target/release/veil
+          - os: ubuntu-22.04-arm
             name: veil-linux-arm64
-            target: aarch64-unknown-linux-musl
-            bin: target/aarch64-unknown-linux-musl/release/veil
+            bin: target/release/veil
           - os: windows-latest
             name: veil-windows-x86_64
             bin: target/release/veil.exe
@@ -47,16 +50,39 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - if: matrix.target
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
+      - if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
       - uses: Swatinem/rust-cache@v2
-      - if: matrix.target
-        run: cargo build --release -p veil --target ${{ matrix.target }}
-      - if: ${{ !matrix.target }}
-        run: cargo build --release -p veil
+      - run: cargo build --release -p veil --features chrome
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
           path: ${{ matrix.bin }}
+
+  # Static server binaries: no UI, no Chrome profile, runs on any Linux.
+  server:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: veil-server-linux-x86_64
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            name: veil-server-linux-arm64
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p veil --no-default-features --features tls --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: target/${{ matrix.target }}/release/veil
