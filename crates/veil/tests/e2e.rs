@@ -27,6 +27,7 @@ async fn start_server(token: &str, upstream: Option<String>) -> Rig {
         keypair: server_key.clone(),
         token: token.into(),
         authorized: HashSet::from([client_key.public]),
+        authorized_file: None,
         upstream_socks: upstream,
     };
     tokio::spawn(server::serve(listener, cfg));
@@ -227,4 +228,30 @@ async fn disabled_client_closes_connection_and_reconnects() {
     .unwrap();
     let (_, code) = socks_connect(h.socks_addr, echo).await;
     assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn authorized_file_is_reread_per_connection() {
+    let server_key = Keypair::generate().unwrap();
+    let late = Keypair::generate().unwrap();
+    let path = std::env::temp_dir().join(format!("veil-authz-{}", std::process::id()));
+    std::fs::write(&path, "# nobody yet\n").unwrap();
+    let listener = server::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    let cfg = server::Config {
+        keypair: server_key.clone(),
+        token: String::new(),
+        authorized: HashSet::new(),
+        authorized_file: Some(path.clone()),
+        upstream_socks: None,
+    };
+    tokio::spawn(server::serve(listener, cfg));
+    assert!(veil::client::dial(&url, "", &late, &server_key.public)
+        .await
+        .is_err());
+    std::fs::write(&path, format!("{} # my mac\n", to_hex(&late.public))).unwrap();
+    assert!(veil::client::dial(&url, "", &late, &server_key.public)
+        .await
+        .is_ok());
+    let _ = std::fs::remove_file(path);
 }

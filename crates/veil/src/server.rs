@@ -31,6 +31,9 @@ pub struct Config {
     pub token: String,
     /// Enrolled client public keys.
     pub authorized: HashSet<Key>,
+    /// File of enrolled client public keys (hex, one per line, `#` comments),
+    /// re-read on every connection so enrolling a device needs no restart.
+    pub authorized_file: Option<std::path::PathBuf>,
     /// Chain outbound connections through this SOCKS5 proxy (`host:port`).
     pub upstream_socks: Option<String>,
 }
@@ -47,6 +50,32 @@ pub async fn serve(listener: TcpListener, cfg: Config) -> Result<(), BoxError> {
         tokio::spawn(async move {
             let _ = handle(stream, cfg).await;
         });
+    }
+}
+
+/// Parse an authorized-keys file: one hex key per line, `#` starts a comment.
+pub fn parse_authorized(text: &str) -> Result<HashSet<Key>, BoxError> {
+    let mut keys = HashSet::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if !line.is_empty() {
+            keys.insert(veil_proto::key_from_hex(line)?);
+        }
+    }
+    Ok(keys)
+}
+
+async fn is_authorized(cfg: &Config, key: &Key) -> bool {
+    if cfg.authorized.contains(key) {
+        return true;
+    }
+    match &cfg.authorized_file {
+        Some(f) => tokio::fs::read_to_string(f)
+            .await
+            .ok()
+            .and_then(|t| parse_authorized(&t).ok())
+            .is_some_and(|k| k.contains(key)),
+        None => false,
     }
 }
 
@@ -87,7 +116,7 @@ async fn handle(stream: TcpStream, cfg: Arc<Config>) -> Result<(), BoxError> {
         _ => return Ok(()),
     };
     let (session, msg2, client_key) = Handshake::respond(&cfg.keypair, &msg1)?;
-    if !cfg.authorized.contains(&client_key) {
+    if !is_authorized(&cfg, &client_key).await {
         return Ok(()); // unknown device: drop silently
     }
     ws.send(Message::Binary(msg2.into())).await?;

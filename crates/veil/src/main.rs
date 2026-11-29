@@ -43,13 +43,9 @@ async fn main() -> Result<(), BoxError> {
                 .iter()
                 .map(|s| key_from_hex(s))
                 .collect::<Result<_, _>>()?;
-            if let Some(f) = arg(&args, "--authorized-file") {
-                for line in std::fs::read_to_string(f)?.lines() {
-                    let line = line.split('#').next().unwrap_or("").trim();
-                    if !line.is_empty() {
-                        authorized.insert(key_from_hex(line)?);
-                    }
-                }
+            let authorized_file = arg(&args, "--authorized-file").map(std::path::PathBuf::from);
+            if let Some(f) = &authorized_file {
+                authorized.extend(server::parse_authorized(&std::fs::read_to_string(f)?)?);
             }
             let listen = arg(&args, "--listen").unwrap_or_else(|| "127.0.0.1:8080".into());
             let listener = server::bind(&listen).await?;
@@ -66,6 +62,7 @@ async fn main() -> Result<(), BoxError> {
                     keypair,
                     token,
                     authorized,
+                    authorized_file,
                     upstream_socks,
                 },
             )
