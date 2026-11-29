@@ -1,0 +1,11 @@
+[package]
+name = "veil"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+veil-proto = { path = "../veil-proto" }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "macros", "time", "sync", "fs"] }
+tokio-tungstenite = "0.26"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
