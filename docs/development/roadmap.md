@@ -11,13 +11,15 @@ Rust only. The earlier Go implementation (M0 to M7: UDP/TCP/TLS/WSS transports, 
 - Exits: direct, SOCKS5, SSH (`ssh -D`); per-client exits
 - Server config file, multiple listeners, decoy page, token gate, hot-reloaded enrolment
 - Terminal UI client
+- Stealth harness (JA3/JA4, header order) and a **Chrome 149 TLS and header profile** for the first hop (`chrome` feature): 20/20 against real Chrome, see [stealth](stealth.md)
+- `wss` listener with your own certificate
 - CI builds for macOS, Linux (static), Windows
 
 ## Next, in order
 
-1. **Detectability harness** (pcap of Chrome vs veil, JA3/JA4, nDPI/Zeek, active probes). See [stealth](stealth.md).
-2. **Chrome TLS and HTTP profile** for the entry hop (BoringSSL).
-3. **Cloudflare Tunnel** end to end: docs, compose file, measurements.
+1. **Cloudflare Tunnel** end to end: docs, compose file, measurements; check Cloudflare does not challenge the client; automatic certificates for `wss`.
+2. **Stealth, next level**: nDPI/Zeek/Suricata over harness captures, scripted active probes, more Chrome versions and a routine to update the profile, **traffic shaping** (padding, jitter, rotation), real-site decoy.
+3. **Deploy to LXC 118** with the rossi.nz SSH exit.
 4. **Whole-device mode (TUN)**: Linux first, then macOS and Windows (Wintun); a user-space TCP/IP stack turns packets into streams; DNS handling; kill switch; split tunnelling.
 5. **UDP**: datagram frames; SOCKS5 UDP ASSOCIATE; then a QUIC/HTTP3 carrier (Chrome QUIC fingerprint) and a UDP carrier, with the replay window they need.
 6. **Traffic shaping**: padding, jitter, connection rotation, several parallel connections.

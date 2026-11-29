@@ -13,6 +13,12 @@ transport = "ws"                            # plain WebSocket; put TLS in front 
 addr = "127.0.0.1:8080"
 
 [[listen]]
+transport = "wss"                           # WebSocket over TLS with your own certificate
+addr = "0.0.0.0:443"
+cert = "/etc/veil/fullchain.pem"
+key = "/etc/veil/privkey.pem"
+
+[[listen]]
 transport = "tcp"                           # raw TCP, optional
 addr = "0.0.0.0:8443"
 
@@ -64,6 +70,16 @@ Requires an `ssh` client on the server machine. The first connection trusts the 
 ### Different exits for different devices
 
 Because a veil server runs on a machine you control, it can still do its own thing: leave directly for some devices and through the web host for others (`exit=` in the authorized file, `default_exit` for everyone else). A server in the middle of a multi-hop route should use `direct`, because the next hop is dialled through the exit.
+
+## Listeners
+
+| transport | use |
+|---|---|
+| `ws` | plain WebSocket on loopback or a private network, with TLS added by something in front (Cloudflare Tunnel, nginx, Caddy) |
+| `wss` | the server terminates TLS itself with the `cert` and `key` you give it (PEM). Use a real certificate for a real domain, e.g. from Let's Encrypt; automatic renewal is not built in yet |
+| `tcp` | raw TCP: fastest, no camouflage |
+
+On `ws` and `wss`, anything that is not a valid WebSocket upgrade gets an ordinary web page.
 
 ## Behind CGNAT: Cloudflare Tunnel
 

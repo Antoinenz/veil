@@ -27,6 +27,12 @@ token = "<shared token>"
 listen = "127.0.0.1:1080"        # optional
 ```
 
+## Looking like Chrome
+
+Builds with the `chrome` feature (all release artifacts) send a Chrome 149 ClientHello and WebSocket headers on the first hop's `wss://` connection (see [stealth](../development/stealth.md) for what is measured). Plain `cargo build` uses rustls and does not. `cargo build --release --features chrome` needs `cmake` and libclang (and `nasm` on Windows).
+
+For a private CA, set `ca_file = "/path/ca.pem"` at the top of `client.toml`.
+
 ## Endpoints and transports
 
 A server can be reached several ways. List them all; the client **races** them (a short stagger between starts), keeps the first that completes a veil handshake, and tries that one first next time. A blocked or slow transport quietly stops being preferred.

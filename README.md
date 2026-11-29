@@ -9,7 +9,7 @@ veil is built for networks that try to stop VPNs. Its most important transport i
 ## What makes it different
 
 - **Transport-agnostic.** One encrypted session protocol (Noise) carried over any transport: WebSocket today, raw TCP today, QUIC and UDP planned. The client races the options and keeps the fastest that works.
-- **Looks like Chrome.** The WebSocket transport is being built to match a real Chrome browser's TLS and HTTP fingerprint, and to hide its traffic shape. This is a measured goal, not a claim: see [stealth](docs/development/stealth.md) for what is done and what is not.
+- **Looks like Chrome.** The WebSocket transport sends the same TLS ClientHello (JA4 identical) and WebSocket headers as Chrome 149, measured against a real Chrome with a test harness in this repo. Traffic shape is not hidden yet, and the claim is only as good as the measurement: see [stealth](docs/development/stealth.md) for exactly what is done and what is not.
 - **Multi-hop.** Route through several servers before the exit. Each hop has its own end-to-end session, so a middle server only relays ciphertext and sees neither who you are talking to nor your traffic.
 - **Exit from a web host that can't run veil.** A server can send its traffic out through a shared web host using nothing but SSH (`ssh -D`), so sites see the web host's address. A machine that can run veil can still do its own thing: each enrolled device can have its own exit.
 - **Works behind CGNAT.** The server only makes outbound connections for you, so it can sit behind Cloudflare Tunnel with no port forwarding.
@@ -17,11 +17,12 @@ veil is built for networks that try to stop VPNs. Its most important transport i
 
 ## Install
 
-Download the binary for your platform from the latest [CI run](https://github.com/Antoinenz/veil/actions/workflows/rust.yml) artifacts (macOS Apple silicon, Linux x86_64 and arm64, Windows), or build it:
+Download from the latest [CI run](https://github.com/Antoinenz/veil/actions/workflows/rust.yml) artifacts: the client with the terminal UI and the Chrome fingerprint (macOS Apple silicon, Linux x86_64 and arm64, Windows) and static server binaries (Linux). Or build it:
 
 ```sh
-cargo build --release                          # client with terminal UI
-cargo build --release --no-default-features    # server only
+cargo build --release                                   # client with terminal UI (rustls: not browser-like)
+cargo build --release --features chrome                 # + Chrome fingerprint (needs cmake and libclang)
+cargo build --release --no-default-features --features tls   # server only
 ```
 
 ## Quick start
@@ -40,7 +41,7 @@ Full walkthroughs: [quick start](docs/guide/quickstart.md), [server](docs/guide/
 
 ## Status
 
-Early. Working: encrypted multiplexed tunnel, WebSocket and TCP transports with fallback, multi-hop routes, SSH/SOCKS/direct exits, per-client exits, terminal UI, decoy page. Not yet: Chrome-grade TLS fingerprint, traffic shaping, QUIC/UDP, whole-device (TUN) mode, mobile. The protocol is unaudited. See the [roadmap](docs/development/roadmap.md).
+Early. Working: encrypted multiplexed tunnel, WebSocket (plain or TLS) and TCP transports with fallback, multi-hop routes, SSH/SOCKS/direct exits, per-client exits, terminal UI, decoy page, Chrome 149 TLS and header fingerprint. Not yet: traffic shaping, QUIC/UDP, whole-device (TUN) mode, mobile. The protocol is unaudited. See the [roadmap](docs/development/roadmap.md).
 
 ## Docs
 

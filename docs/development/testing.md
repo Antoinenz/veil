@@ -23,6 +23,14 @@ cargo test
 | `authorized_file_is_reread_per_connection`, `authorized_file_syntax_and_exits` | enrolment without restart |
 | `disabled_client_closes_connection_and_reconnects` | engine on/off |
 
+| `wss_with_a_private_ca` | TLS termination in the server, `ca_file`, decoy on the same port; runs the Chrome-profile client when built with `--features chrome` |
+
+`cargo test -p veil --features chrome --test e2e` exercises the BoringSSL path (needs cmake and libclang).
+
+## Stealth harness
+
+`scripts/stealth-compare.sh` fingerprints real Chrome and veil against `veil-harness` and prints a score; see [stealth](stealth.md). It needs Node with `playwright-core` and a Chromium it can launch. It is not part of `cargo test`.
+
 ## Manual checks
 
 - **SSH exit** (needs sshd): run a server with `[exit.x] kind = "ssh"` pointing at another machine, then request an address that exists only on that machine (for example `127.0.0.1:PORT` of a service bound to loopback there) through the client's SOCKS port.

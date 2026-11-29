@@ -26,7 +26,7 @@ Everything above the carrier is transport-agnostic. A new transport only has to 
 | `veil-proto` | Noise handshake and session (`snow`); nothing else, so it stays small and reviewable |
 | `veil` | everything else: transports, mux, server, client engine, exits, config, terminal UI (feature `tui`), the `veil` binary |
 
-Modules in `veil`: `transport/` (carriers, endpoint racing), `mux`, `link` (session over a carrier plus a mux), `client` (supervisor, local SOCKS5, route building), `server` (listeners, decoy, per-client exits), `exit` (direct, SOCKS, ssh), `socks`, `config`, `keys`, `tui`.
+Modules in `veil`: `transport/` (carriers: WebSocket via tungstenite/rustls, TCP, and the Chrome-profile WebSocket via BoringSSL behind the `chrome` feature; endpoint racing), `mux`, `link` (session over a carrier plus a mux), `client` (supervisor, local SOCKS5, route building), `server` (listeners, decoy, per-client exits), `exit` (direct, SOCKS, ssh), `socks`, `config`, `keys`, `tui`.
 
 ## Why streams, not packets
 
@@ -61,4 +61,4 @@ Each stream has a 256 KiB receive window. The receiver returns credit as it writ
 
 ## Server front door
 
-On the `ws` listener, a request that is not a WebSocket upgrade, or has the wrong token, gets an ordinary 200 page. After the Noise handshake, a key that is not enrolled is dropped silently. The authorized file is re-read per connection.
+On the `ws` and `wss` listeners (the latter terminates TLS with your own certificate), a request that is not a WebSocket upgrade, or has the wrong token, gets an ordinary 200 page. After the Noise handshake, a key that is not enrolled is dropped silently. The authorized file is re-read per connection.
