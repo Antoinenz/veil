@@ -15,7 +15,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
     executablePath: process.env.CHROME || undefined,
     args: ['--no-sandbox', '--ignore-certificate-errors'],
   });
-  const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true, locale: 'en-US' });
   const page = await ctx.newPage();
   console.log('chrome', browser.version());
   await page.goto(url, { waitUntil: 'load', timeout: 20000 }).catch((e) => console.log('goto:', e.message.slice(0, 120)));

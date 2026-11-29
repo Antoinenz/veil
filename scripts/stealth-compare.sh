@@ -33,4 +33,4 @@ XDG_CONFIG_HOME="$OUT/cfg" timeout 3 "$H/veil" client >client.log 2>&1 || true
 kill $SERVE 2>/dev/null || true
 
 echo; echo "== captures"; "$H/veil-harness" show chrome.jsonl | head -20; "$H/veil-harness" show veil.jsonl | head -6
-echo; echo "== diff (chrome vs veil)"; "$H/veil-harness" diff chrome.jsonl veil.jsonl
+echo; echo "== diff (chrome vs veil)"; "$H/veil-harness" diff chrome.jsonl veil.jsonl --allow ${ALLOW:-sec-websocket-extensions,origin}

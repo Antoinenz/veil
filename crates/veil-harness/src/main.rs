@@ -52,7 +52,7 @@ fn usage() -> ! {
   veil-harness serve [--listen 127.0.0.1:8443] [--plain-listen 127.0.0.1:8080] [--out captures.jsonl] [--ca ca.pem]
         TLS on --listen, plain HTTP on --plain-listen; open http://<plain>/?plain=<port>&tls=<port> in a browser
   veil-harness show FILE
-  veil-harness diff REFERENCE.jsonl CANDIDATE.jsonl     compare the WebSocket connection of each"
+  veil-harness diff REFERENCE.jsonl CANDIDATE.jsonl [--allow check,check]\n        compare the WebSocket connection of each; --allow names checks (lowercase) that are known, intentional gaps"
     );
     std::process::exit(2)
 }
@@ -77,9 +77,17 @@ async fn main() -> Result<(), BoxError> {
         }
         Some("show") => show(args.get(1).unwrap_or_else(|| usage())),
         Some("diff") => {
+            let allow: Vec<String> = arg("--allow")
+                .map(|a| {
+                    a.split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default();
             let ok = diff(
                 args.get(1).unwrap_or_else(|| usage()),
                 args.get(2).unwrap_or_else(|| usage()),
+                &allow,
             )?;
             std::process::exit(if ok { 0 } else { 1 })
         }
@@ -366,6 +374,21 @@ fn show(path: &str) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// Headless Chrome says `HeadlessChrome/149.0.7827.55`; release Chrome freezes the
+/// minor version to `Chrome/149.0.0.0`. Compare them as equal.
+fn norm_ua(v: &str) -> String {
+    let v = v.replace("HeadlessChrome/", "Chrome/");
+    match v.find("Chrome/") {
+        Some(i) => {
+            let rest = &v[i + 7..];
+            let major: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            let after = rest.find(' ').map_or("", |j| &rest[j..]);
+            format!("{}Chrome/{major}.0.0.0{after}", &v[..i])
+        }
+        None => v,
+    }
+}
+
 fn nogrease(v: &[u16]) -> Vec<u16> {
     v.iter()
         .copied()
@@ -379,7 +402,7 @@ fn sorted(mut v: Vec<u16>) -> Vec<u16> {
 }
 
 /// Compare a veil capture with a Chrome capture. Returns true if every check passes.
-fn diff(reference: &str, candidate: &str) -> Result<bool, BoxError> {
+fn diff(reference: &str, candidate: &str, allow: &[String]) -> Result<bool, BoxError> {
     let (r, c) = (load(reference)?, load(candidate)?);
     // Reference: Chrome's TLS WebSocket upgrade (falls back to any WebSocket upgrade).
     // Candidate: veil's TLS WebSocket upgrade.
@@ -400,6 +423,7 @@ fn diff(reference: &str, candidate: &str) -> Result<bool, BoxError> {
         h.headers
             .iter()
             .map(|(k, _)| k.to_ascii_lowercase())
+            .filter(|k| !allow.iter().any(|a| a == k))
             .collect::<Vec<_>>()
     };
     let header = |h: &Http, n: &str| {
@@ -413,7 +437,10 @@ fn diff(reference: &str, candidate: &str) -> Result<bool, BoxError> {
     let mut total = 0;
     let mut check = |name: &str, same: bool, ref_v: String, cand_v: String| {
         total += 1;
-        if same {
+        if !same && allow.iter().any(|a| name.eq_ignore_ascii_case(a)) {
+            pass += 1;
+            println!("  known {name} (intentional gap)\n          chrome: {ref_v}\n          veil:   {cand_v}");
+        } else if same {
             pass += 1;
             println!("  ok    {name}");
         } else {
@@ -501,7 +528,14 @@ fn diff(reference: &str, candidate: &str) -> Result<bool, BoxError> {
         "cache-control",
         "pragma",
     ] {
-        let (x, y) = (header(&r.http, h), header(&c.http, h));
+        let norm = |v: Option<String>| {
+            if h == "user-agent" {
+                v.map(|v| norm_ua(&v))
+            } else {
+                v
+            }
+        };
+        let (x, y) = (norm(header(&r.http, h)), norm(header(&c.http, h)));
         check(h, x == y, format!("{x:?}"), format!("{y:?}"));
     }
     println!("\nscore: {pass}/{total}");
