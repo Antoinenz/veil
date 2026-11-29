@@ -6,15 +6,21 @@
 //! CGNAT when fronted by Cloudflare Tunnel (which dials out to Cloudflare).
 
 use crate::{
-    exit::{Exit, ExitSpec, Exits},
+    admin,
+    exit::{Exit, ExitConfig, Exits},
     link,
     mux::{Incoming, OpenError, Stats},
     transport::{tcp, ws, Carrier},
-    BoxError, AUTH_HEADER,
+    BoxError, AUTH_HEADER, ENROLL_HEADER,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use std::{
     pin::Pin,
     task::{Context as TaskContext, Poll},
@@ -32,8 +38,9 @@ use tokio_tungstenite::{
 };
 use veil_proto::{key_from_hex, Handshake, Key, Keypair};
 
-/// Enrolled clients: public key -> the exit it should use (None = default).
-pub type Authorized = HashMap<Key, Option<String>>;
+/// Enrolled clients: public key -> the exits that device may use, first = its
+/// default (`None`: all of the server's exits, the server's default first).
+pub type Authorized = HashMap<Key, Option<Vec<String>>>;
 
 #[derive(Clone)]
 pub struct Config {
@@ -44,7 +51,14 @@ pub struct Config {
     /// File of enrolled clients, re-read on every connection so enrolling a
     /// device needs no restart. Format: see [`parse_authorized`].
     pub authorized_file: Option<PathBuf>,
+    /// One-time invite codes (`veil server invite`); needs `authorized_file`.
+    pub invites_file: Option<PathBuf>,
     pub exits: Exits,
+    /// How often live sessions are re-checked against the authorized file, so a
+    /// revoked device is cut off without waiting for it to reconnect.
+    pub revoke_check: Duration,
+    /// Serialises edits to the authorized and invites files.
+    pub(crate) edit_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Config {
@@ -54,13 +68,18 @@ impl Config {
             token: String::new(),
             authorized: HashMap::new(),
             authorized_file: None,
+            invites_file: None,
             exits: Exits::direct(),
+            revoke_check: Duration::from_secs(15),
+            edit_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
 
 /// Parse an authorized-clients file. One client per line:
-/// `<public-key-hex> [exit=<name>]  # comment`.
+/// `<public-key-hex> [exits=a,b,c]  # name`. The listed exits are the only ones the
+/// device may use, the first being its default; without `exits=` it may use all.
+/// (`exit=a` is accepted as a one-exit list.)
 pub fn parse_authorized(text: &str) -> Result<Authorized, BoxError> {
     let mut out = HashMap::new();
     for line in text.lines() {
@@ -70,20 +89,45 @@ pub fn parse_authorized(text: &str) -> Result<Authorized, BoxError> {
         }
         let mut parts = line.split_whitespace();
         let key = key_from_hex(parts.next().unwrap())?;
-        let mut exit = None;
+        let mut exits = None;
         for p in parts {
-            match p.strip_prefix("exit=") {
-                Some(n) => exit = Some(n.to_owned()),
+            match p.strip_prefix("exits=").or_else(|| p.strip_prefix("exit=")) {
+                Some(n) => {
+                    exits = Some(
+                        n.split(',')
+                            .filter(|x| !x.is_empty())
+                            .map(String::from)
+                            .collect(),
+                    )
+                }
                 None => return Err(format!("unknown option {p:?} in authorized file").into()),
             }
         }
-        out.insert(key, exit);
+        out.insert(key, exits);
     }
     Ok(out)
 }
 
-/// A client's entry, if enrolled (`Some(exit preference)`).
-async fn authorize(cfg: &Config, key: &Key) -> Option<Option<String>> {
+/// Is `key` still enrolled? A file that cannot be read right now counts as yes: a
+/// glitch must not disconnect everyone.
+async fn still_authorized(cfg: &Config, key: &Key) -> bool {
+    if cfg.authorized.contains_key(key) {
+        return true;
+    }
+    let Some(path) = cfg.authorized_file.as_ref() else {
+        return false;
+    };
+    match tokio::fs::read_to_string(path)
+        .await
+        .map(|t| parse_authorized(&t))
+    {
+        Ok(Ok(m)) => m.contains_key(key),
+        _ => true,
+    }
+}
+
+/// A client's entry, if enrolled (`Some(allowed exits)`).
+async fn authorize(cfg: &Config, key: &Key) -> Option<Option<Vec<String>>> {
     if let Some(e) = cfg.authorized.get(key) {
         return Some(e.clone());
     }
@@ -117,23 +161,34 @@ pub struct Listen {
     pub key: Option<String>,
 }
 
-/// `server.toml`. See `docs/guide/server.md`.
+/// `server.toml`. See `docs/guide/server.md`. Relative paths are relative to the
+/// directory holding this file, so the whole directory can be moved or copied.
 #[derive(Debug, Deserialize)]
 pub struct ServerFile {
+    /// A name for this server, shown in invites.
+    #[serde(default)]
+    pub name: String,
+    /// What invites tell new devices to connect to, e.g. `wss://vpn.example.com/`.
+    #[serde(default)]
+    pub public_url: Option<String>,
     #[serde(default = "default_key_file")]
     pub key_file: String,
     #[serde(default)]
     pub token: String,
     pub authorized_file: Option<String>,
+    pub invites_file: Option<String>,
+    /// The exit used by devices that do not ask for one.
     pub default_exit: Option<String>,
     #[serde(default)]
     pub listen: Vec<Listen>,
     #[serde(default)]
-    pub exit: HashMap<String, ExitSpec>,
+    pub exit: BTreeMap<String, ExitConfig>,
+    #[serde(skip)]
+    pub base_dir: PathBuf,
 }
 
 fn default_key_file() -> String {
-    "veil.key".into()
+    "server.key".into()
 }
 
 impl ServerFile {
@@ -141,26 +196,50 @@ impl ServerFile {
         Ok(toml::from_str(text)?)
     }
 
-    /// Build the runtime config. Must run inside the tokio runtime (ssh exits spawn tasks).
+    pub fn load(path: &Path) -> Result<Self, BoxError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let mut f = Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        f.base_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        Ok(f)
+    }
+
+    pub fn resolve(&self, p: &str) -> PathBuf {
+        let p = Path::new(p);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.base_dir.join(p)
+        }
+    }
+
+    /// Build the runtime config. Must run inside the tokio runtime (ssh and veil exits spawn tasks).
     pub async fn into_config(self) -> Result<(Config, Vec<Listen>), BoxError> {
-        let keypair = crate::keys::load_or_create(&self.key_file).await?;
-        let exits = Exits::build(&self.exit, self.default_exit.as_deref())?;
+        let key_path = self.resolve(&self.key_file);
+        let keypair = crate::keys::load_or_create(&key_path.to_string_lossy()).await?;
+        let exits = Exits::build(&self.exit, self.default_exit.as_deref(), &keypair)?;
         let mut cfg = Config::new(keypair);
-        cfg.token = self.token;
+        cfg.token = self.token.clone();
         cfg.exits = exits.clone();
-        if let Some(f) = self.authorized_file {
-            cfg.authorized = parse_authorized(&std::fs::read_to_string(&f)?)?;
+        if let Some(f) = &self.authorized_file {
+            let path = self.resolve(f);
+            // A missing file is fine: nobody is enrolled yet.
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                cfg.authorized =
+                    parse_authorized(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
             for (k, e) in &cfg.authorized {
-                if let Some(e) = e.as_deref().filter(|e| !exits.has(e)) {
+                if let Some(name) = e.iter().flatten().find(|n| !exits.has(n)) {
                     return Err(format!(
-                        "client {} uses undefined exit {e:?}",
+                        "device {} is limited to exit {name:?}, which is not defined in server.toml",
                         veil_proto::to_hex(k)
                     )
                     .into());
                 }
             }
-            cfg.authorized_file = Some(PathBuf::from(f));
+            cfg.authorized_file = Some(path);
         }
+        cfg.invites_file = self.invites_file.as_deref().map(|f| self.resolve(f));
         let listen = if self.listen.is_empty() {
             vec![Listen {
                 transport: ListenKind::Ws,
@@ -170,6 +249,20 @@ impl ServerFile {
             }]
         } else {
             self.listen
+                .iter()
+                .map(|l| Listen {
+                    transport: l.transport,
+                    addr: l.addr.clone(),
+                    cert: l
+                        .cert
+                        .as_deref()
+                        .map(|c| self.resolve(c).to_string_lossy().into_owned()),
+                    key: l
+                        .key
+                        .as_deref()
+                        .map(|c| self.resolve(c).to_string_lossy().into_owned()),
+                })
+                .collect()
         };
         Ok((cfg, listen))
     }
@@ -201,7 +294,7 @@ pub async fn serve_tcp(listener: TcpListener, cfg: Config) -> Result<(), BoxErro
         let _ = stream.set_nodelay(true);
         let cfg = cfg.clone();
         tokio::spawn(async move {
-            let _ = session(tcp::carrier(stream), cfg).await;
+            let _ = session(tcp::carrier(stream), cfg, None).await;
         });
     }
 }
@@ -408,8 +501,15 @@ where
         inner: stream,
     };
     let token = cfg.token.clone();
+    let enroll: Arc<Mutex<Option<String>>> = Arc::default();
+    let enroll_slot = enroll.clone();
     #[allow(clippy::result_large_err)] // signature fixed by tungstenite
     let gate = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        *enroll_slot.lock().unwrap() = req
+            .headers()
+            .get(ENROLL_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
         let ok = token.is_empty()
             || req
                 .headers()
@@ -422,26 +522,73 @@ where
         }
     };
     let ws = accept_hdr_async(stream, gate).await?;
-    session(ws::carrier(ws), cfg).await
+    let enroll = enroll.lock().unwrap().take();
+    session(ws::carrier(ws), cfg, enroll).await
 }
 
 // ---- one client session ----------------------------------------------------
 
-async fn session(mut carrier: Carrier, cfg: Arc<Config>) -> Result<(), BoxError> {
+async fn session(
+    mut carrier: Carrier,
+    cfg: Arc<Config>,
+    enroll: Option<String>,
+) -> Result<(), BoxError> {
     let msg1 = match tokio::time::timeout(Duration::from_secs(10), carrier.rx.next()).await {
         Ok(Some(Ok(m))) => m,
         _ => return Ok(()),
     };
     let (session, msg2, client_key) = Handshake::respond(&cfg.keypair, &msg1)?;
-    let Some(exit_pref) = authorize(&cfg, &client_key).await else {
-        return Ok(()); // unknown device: drop silently
+    let allowed = match authorize(&cfg, &client_key).await {
+        Some(a) => a,
+        // Not enrolled: a valid one-time invite code enrols it now.
+        None => match enroll {
+            Some(code) => match admin::consume_invite(&cfg, &code, &client_key).await {
+                Some(a) => a,
+                None => return Ok(()),
+            },
+            None => return Ok(()), // unknown device: drop silently
+        },
     };
     carrier.tx.send(msg2).await?;
-    let exit = cfg.exits.pick(exit_pref.as_deref());
+    // The exits this device may use, its default first.
+    let names = cfg.exits.names_for(allowed.as_deref());
 
     let mut link = link::start(carrier, session, Arc::new(Stats::default()));
-    while let Some(req) = link.incoming.recv().await {
-        tokio::spawn(relay(req, exit.clone()));
+    link.mux.announce_exits(&names).await;
+    // End the session soon after the device is revoked.
+    let revoked = {
+        let (cfg, key) = (cfg.clone(), client_key);
+        async move {
+            loop {
+                tokio::time::sleep(cfg.revoke_check).await;
+                if !still_authorized(&cfg, &key).await {
+                    return;
+                }
+            }
+        }
+    };
+    let accept = async {
+        while let Some(req) = link.incoming.recv().await {
+            let name = req.exit.clone().or_else(|| names.first().cloned());
+            match name
+                .filter(|n| names.contains(n))
+                .and_then(|n| cfg.exits.get(&n))
+            {
+                Some(exit) => {
+                    tokio::spawn(relay(req, exit));
+                }
+                None => {
+                    tokio::spawn(async move { req.reject(OpenError::Forbidden).await });
+                }
+            }
+        }
+    };
+    tokio::select! {
+        _ = accept => {}
+        _ = revoked => {
+            eprintln!("device {} was revoked: closing its session", &veil_proto::to_hex(&client_key)[..12]);
+            link.done.abort();
+        }
     }
     Ok(())
 }
@@ -450,6 +597,7 @@ fn classify(e: &std::io::Error) -> OpenError {
     use std::io::ErrorKind::*;
     match e.kind() {
         ConnectionRefused => OpenError::Refused,
+        PermissionDenied => OpenError::Forbidden,
         TimedOut => OpenError::Timeout,
         HostUnreachable | NetworkUnreachable | NotFound => OpenError::Unreachable,
         _ => OpenError::General,
@@ -458,10 +606,9 @@ fn classify(e: &std::io::Error) -> OpenError {
 
 async fn relay(req: Incoming, exit: Arc<Exit>) {
     match exit.dial(&req.target).await {
-        Ok(mut tcp) => {
-            let _ = tcp.set_nodelay(true);
+        Ok(mut upstream) => {
             let mut local = req.accept().await;
-            let _ = tokio::io::copy_bidirectional(&mut local, &mut tcp).await;
+            let _ = tokio::io::copy_bidirectional(&mut local, &mut upstream).await;
         }
         Err(e) => req.reject(classify(&e)).await,
     }

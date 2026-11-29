@@ -7,6 +7,7 @@
 //! pass through several servers, and a server's exit can be a web host reached
 //! over SSH. See `docs/development/architecture.md`.
 
+pub mod admin;
 pub mod client;
 pub mod config;
 pub mod exit;
@@ -22,5 +23,7 @@ pub mod tui;
 
 /// Header carrying the tunnel token on the upgrade request.
 pub const AUTH_HEADER: &str = "x-veil-auth";
+/// Header carrying a one-time invite code on the first connection of a new device.
+pub const ENROLL_HEADER: &str = "x-veil-enroll";
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
