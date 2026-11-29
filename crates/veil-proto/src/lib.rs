@@ -104,7 +104,9 @@ impl Handshake {
     pub fn finish(mut self, msg2: &[u8]) -> Result<Session> {
         let mut buf = vec![0u8; MAX_MSG];
         self.hs.read_message(msg2, &mut buf)?;
-        Ok(Session { ts: self.hs.into_transport_mode()? })
+        Ok(Session {
+            ts: self.hs.into_transport_mode()?,
+        })
     }
 
     /// Server side: consume message 1. Returns the session, message 2 to send,
@@ -124,7 +126,13 @@ impl Handshake {
             .ok_or(Error::BadKeyLength)?
             .try_into()
             .map_err(|_| Error::BadKeyLength)?;
-        Ok((Session { ts: hs.into_transport_mode()? }, out, client))
+        Ok((
+            Session {
+                ts: hs.into_transport_mode()?,
+            },
+            out,
+            client,
+        ))
     }
 }
 

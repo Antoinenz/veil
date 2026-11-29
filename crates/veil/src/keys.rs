@@ -13,7 +13,11 @@ pub async fn load_or_create(path: &str) -> Result<Keypair, BoxError> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let kp = Keypair::generate()?;
-            write_private(path, format!("{}\n{}\n", to_hex(&kp.private), to_hex(&kp.public))).await?;
+            write_private(
+                path,
+                format!("{}\n{}\n", to_hex(&kp.private), to_hex(&kp.public)),
+            )
+            .await?;
             Ok(kp)
         }
         Err(e) => Err(e.into()),
