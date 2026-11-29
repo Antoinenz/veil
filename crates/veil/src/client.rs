@@ -50,7 +50,7 @@ async fn connect_route(
     let last = cfg.hops.len() - 1;
     let mut mux = None;
     for (i, hop) in cfg.hops.iter().enumerate() {
-        let c = connect_hop(hop, i, &underlay, keypair, memory).await?;
+        let c = connect_hop(hop, i, &underlay, keypair, memory, cfg.ca_file.as_deref()).await?;
         path.push(hop.endpoint[c.endpoint].label());
         let hop_stats = if i == last {
             stats.clone()

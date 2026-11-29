@@ -43,6 +43,7 @@ pub struct Connected {
 async fn attempt(
     ep: Endpoint,
     token: String,
+    ca_file: Option<String>,
     underlay: Underlay,
     me: Keypair,
     server_key: [u8; 32],
@@ -51,11 +52,9 @@ async fn attempt(
         let mut carrier = match ep.transport {
             TransportKind::Ws => {
                 let url = ep.url.as_deref().ok_or("ws endpoint needs a url")?;
-                ws::dial(
-                    url,
-                    &token,
-                    |h, p| async move { underlay.connect(&h, p).await },
-                )
+                ws::dial(url, &token, ca_file.as_deref(), |h, p| async move {
+                    underlay.connect(&h, p).await
+                })
                 .await?
             }
             TransportKind::Tcp => {
@@ -82,6 +81,7 @@ pub async fn connect_hop(
     underlay: &Underlay,
     me: &Keypair,
     memory: &Memory,
+    ca_file: Option<&str>,
 ) -> Result<Connected, BoxError> {
     let server_key = key_from_hex(&hop.key)?;
     let mut order: Vec<usize> = (0..hop.endpoint.len()).collect();
@@ -91,15 +91,16 @@ pub async fn connect_hop(
     }
     let mut set = JoinSet::new();
     for (rank, idx) in order.into_iter().enumerate() {
-        let (ep, token, underlay, me) = (
+        let (ep, token, ca, underlay, me) = (
             hop.endpoint[idx].clone(),
             hop.token.clone(),
+            ca_file.map(String::from),
             underlay.clone(),
             me.clone(),
         );
         set.spawn(async move {
             tokio::time::sleep(STAGGER * rank as u32).await;
-            (idx, attempt(ep, token, underlay, me, server_key).await)
+            (idx, attempt(ep, token, ca, underlay, me, server_key).await)
         });
     }
     let mut errors = Vec::new();

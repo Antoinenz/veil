@@ -87,6 +87,8 @@ pub struct ClientConfig {
     pub listen: String,
     /// Entry first, exit last.
     pub hops: Vec<Hop>,
+    /// Extra trusted CA certificates (PEM) for `wss://` endpoints with a private CA.
+    pub ca_file: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -99,6 +101,8 @@ struct Raw {
     token: String,
     #[serde(default = "default_listen")]
     listen: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ca_file: Option<String>,
     #[serde(default, rename = "hop", skip_serializing_if = "Vec::is_empty")]
     hops: Vec<Hop>,
 }
@@ -112,6 +116,7 @@ impl Default for ClientConfig {
         Self {
             listen: default_listen(),
             hops: vec![],
+            ca_file: None,
         }
     }
 }
@@ -144,6 +149,7 @@ impl ClientConfig {
                 token: token.into(),
                 endpoint: vec![Endpoint::ws(url)],
             }],
+            ca_file: None,
         }
     }
 
@@ -180,6 +186,7 @@ impl ClientConfig {
         Ok(Self {
             listen: raw.listen,
             hops,
+            ca_file: raw.ca_file,
         })
     }
 
@@ -191,6 +198,7 @@ impl ClientConfig {
                 server_key: h.key.clone(),
                 token: h.token.clone(),
                 listen: self.listen.clone(),
+                ca_file: self.ca_file.clone(),
                 hops: vec![],
             }
         } else {

@@ -132,6 +132,7 @@ async fn start_client_cfg(cfg: ClientConfig, key: &Keypair) -> client::Handle {
 async fn start_client(rig: &Rig, token: &str) -> client::Handle {
     let cfg = ClientConfig {
         listen: "127.0.0.1:0".into(),
+        ca_file: None,
         hops: vec![rig.hop(vec![Endpoint::ws(&rig.ws_url)], token)],
     };
     start_client_cfg(cfg, &rig.client_key).await
@@ -172,7 +173,7 @@ async fn can_connect(
         token: token.into(),
         endpoint: vec![endpoint],
     };
-    connect_hop(&hop, 0, &Underlay::Direct, me, &Memory::default())
+    connect_hop(&hop, 0, &Underlay::Direct, me, &Memory::default(), None)
         .await
         .is_ok()
         && !rig.ws_url.is_empty()
@@ -201,6 +202,7 @@ async fn raw_tcp_transport_works() {
     let rig = start_server("", Exits::direct()).await;
     let cfg = ClientConfig {
         listen: "127.0.0.1:0".into(),
+        ca_file: None,
         hops: vec![rig.hop(vec![Endpoint::tcp(&rig.tcp_addr)], "")],
     };
     let h = start_client_cfg(cfg, &rig.client_key).await;
@@ -267,13 +269,14 @@ async fn falls_back_to_a_working_endpoint() {
     };
     let hop = rig.hop(vec![Endpoint::tcp(&dead), Endpoint::ws(&rig.ws_url)], "");
     let memory = Memory::default();
-    let c = connect_hop(&hop, 0, &Underlay::Direct, &rig.client_key, &memory)
+    let c = connect_hop(&hop, 0, &Underlay::Direct, &rig.client_key, &memory, None)
         .await
         .unwrap();
     assert_eq!(c.endpoint, 1, "the ws endpoint should win");
 
     let cfg = ClientConfig {
         listen: "127.0.0.1:0".into(),
+        ca_file: None,
         hops: vec![hop],
     };
     let h = start_client_cfg(cfg, &rig.client_key).await;
@@ -294,6 +297,7 @@ async fn three_hops_each_see_only_the_next() {
 
     let cfg = ClientConfig {
         listen: "127.0.0.1:0".into(),
+        ca_file: None,
         hops: vec![
             a.hop(vec![Endpoint::ws(&a.ws_url)], ""),
             b.hop(vec![Endpoint::tcp(&b.tcp_addr)], ""),
@@ -347,6 +351,7 @@ async fn each_client_can_have_its_own_exit() {
     let mk = |key: &Keypair| {
         let c = ClientConfig {
             listen: "127.0.0.1:0".into(),
+            ca_file: None,
             hops: vec![rig.hop(vec![Endpoint::ws(&rig.ws_url)], "")],
         };
         (c, key.clone())

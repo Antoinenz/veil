@@ -5,9 +5,9 @@ use crate::{BoxError, AUTH_HEADER};
 use futures_util::{future::ready, SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::{
-    client_async_tls,
+    client_async_tls_with_config,
     tungstenite::{client::IntoClientRequest, Message},
-    WebSocketStream,
+    Connector, WebSocketStream,
 };
 
 /// Wrap an established WebSocket as a carrier (client or server side).
@@ -34,10 +34,41 @@ where
     }
 }
 
-/// Open a WebSocket to `url` over `stream` (TLS is added for `wss://`).
-/// `connect` is called with `(host, port)` to obtain the underlying stream, so
-/// the caller decides whether it is a direct socket or another hop.
-pub async fn dial<F, Fut>(url: &str, token: &str, connect: F) -> Result<Carrier, BoxError>
+/// rustls client config: the web roots plus, optionally, an extra CA bundle (PEM)
+/// for private or self-signed deployments.
+#[cfg(feature = "tls")]
+fn connector(ca_file: Option<&str>) -> Result<Option<Connector>, BoxError> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    let mut roots =
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(f) = ca_file {
+        for cert in CertificateDer::pem_file_iter(f)? {
+            roots.add(cert?)?;
+        }
+    }
+    let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(Some(Connector::Rustls(std::sync::Arc::new(cfg))))
+}
+
+#[cfg(not(feature = "tls"))]
+fn connector(_ca_file: Option<&str>) -> Result<Option<Connector>, BoxError> {
+    Ok(None)
+}
+
+/// Open a WebSocket to `url` (TLS is added for `wss://`). `connect` is called
+/// with `(host, port)` to obtain the underlying stream, so the caller decides
+/// whether it is a direct socket or another hop.
+pub async fn dial<F, Fut>(
+    url: &str,
+    token: &str,
+    ca_file: Option<&str>,
+    connect: F,
+) -> Result<Carrier, BoxError>
 where
     F: FnOnce(String, u16) -> Fut,
     Fut: std::future::Future<Output = std::io::Result<BoxedStream>>,
@@ -51,6 +82,6 @@ where
     let host = uri.host().ok_or("url has no host")?.to_owned();
     let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
     let stream = connect(host, port).await?;
-    let (ws, _) = client_async_tls(req, stream).await?;
+    let (ws, _) = client_async_tls_with_config(req, stream, None, connector(ca_file)?).await?;
     Ok(carrier(ws))
 }
