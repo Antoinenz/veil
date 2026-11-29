@@ -67,12 +67,19 @@ pub async fn dial<F, Fut>(
     url: &str,
     token: &str,
     ca_file: Option<&str>,
+    direct: bool,
     connect: F,
 ) -> Result<Carrier, BoxError>
 where
     F: FnOnce(String, u16) -> Fut,
     Fut: std::future::Future<Output = std::io::Result<BoxedStream>>,
 {
+    // Direct wss:// is the one connection a network can see: make it look like Chrome.
+    #[cfg(feature = "chrome")]
+    if direct && url.starts_with("wss://") {
+        return super::chrome::dial(url, token, ca_file).await;
+    }
+    let _ = direct;
     let mut req = url.into_client_request()?;
     if !token.is_empty() {
         req.headers_mut().insert(AUTH_HEADER, token.parse()?);

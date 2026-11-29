@@ -12,6 +12,8 @@
 //!
 //! Planned: `quic` (HTTP/3 datagrams), `udp`. See `docs/development/roadmap.md`.
 
+#[cfg(feature = "chrome")]
+pub mod chrome;
 pub mod select;
 pub mod tcp;
 pub mod ws;

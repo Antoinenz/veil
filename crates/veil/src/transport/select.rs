@@ -52,7 +52,8 @@ async fn attempt(
         let mut carrier = match ep.transport {
             TransportKind::Ws => {
                 let url = ep.url.as_deref().ok_or("ws endpoint needs a url")?;
-                ws::dial(url, &token, ca_file.as_deref(), |h, p| async move {
+                let direct = matches!(underlay, Underlay::Direct);
+                ws::dial(url, &token, ca_file.as_deref(), direct, |h, p| async move {
                     underlay.connect(&h, p).await
                 })
                 .await?
