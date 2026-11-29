@@ -2,14 +2,23 @@
 
 ## Terminal UI
 
-`veil` (or `veil tui`) opens the interface: connection state, latency, open streams, live down/up graphs and a log.
+`veil` (or `veil tui`) opens the interface. It has four tabs:
+
+- **Overview**: the connection state, the route drawn end to end (this device → server(s) → exit → internet), a live down/up chart, session numbers (exit, latency, data, connections, proxy address) and recent activity.
+- **Exits**: every exit the server offers this device. `●` marks the one in use; pick another with Enter. Each row shows the per-app proxy address for that exit.
+- **Activity**: the full log, scrollable.
+- **Settings**: paste an invite (or type the server details) and save. Pasting works directly in most terminals.
 
 | Key | Action |
 |---|---|
-| `c` / Enter | connect / disconnect |
-| `e` | switch exit (instant; the server tells the device which exits it may use) |
+| `1`-`4`, `←` `→` | switch tab |
+| `c` / Space | connect / disconnect |
+| `e` | switch to the next exit (instant; the choice is remembered) |
 | `p` | point the system SOCKS proxy at veil (macOS) and back |
 | `s` | settings |
+| `↑` `↓`, Enter | move and choose in lists and the settings form |
+| Ctrl-S | save the settings and connect |
+| `?` | all keys |
 | `q`, Ctrl-C | quit |
 
 Settings edits a single server (one WebSocket endpoint). Anything more elaborate (several endpoints, several hops) is configured in `client.toml`; the UI shows it and runs it.
@@ -26,7 +35,7 @@ Settings edits a single server (one WebSocket endpoint). Anything more elaborate
 
 ## Choosing the exit
 
-A server can offer several exits (home internet, home LAN, a web host, another server). The UI shows the one in use; `e` switches to the next, with no reconnect. Set the starting one in `client.toml` with `exit = "webhost"`.
+A server can offer several exits (home internet, home LAN, a web host, another server). The UI shows the one in use; `e` switches to the next, or pick one on the Exits tab. It applies to new connections at once, with no reconnect, and is saved to `client.toml` (`exit = "webhost"`) for next time.
 
 Any app can also choose per connection through the SOCKS username: `socks5h://webhost@127.0.0.1:1080`. The password is ignored. An exit the server does not offer this device is refused, never replaced by another.
 
