@@ -1,0 +1,489 @@
+//! Stream multiplexer carried inside the encrypted session.
+//!
+//! Instead of tunnelling raw IP packets (TCP-over-TCP over a WebSocket melts
+//! down under loss), each proxied connection is its own stream with credit-based
+//! flow control. The mux only deals in opaque frames: [`Link`](crate::link)
+//! moves them over the Noise session, so the same mux will run over other
+//! carriers later.
+//!
+//! Frame (plaintext, inside one Noise message): `kind u8 | stream u32 BE | payload`.
+
+use crate::BoxError;
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream},
+    sync::{mpsc, oneshot, Semaphore},
+};
+
+/// Per-stream receive window (bytes the peer may send before we credit it back).
+pub const WINDOW: usize = 256 * 1024;
+/// Largest DATA payload.
+pub const CHUNK: usize = 16 * 1024;
+/// Most concurrent streams one session may hold.
+pub const MAX_STREAMS: usize = 1024;
+const KEEPALIVE: Duration = Duration::from_secs(20);
+/// Close the session if nothing at all arrives for this long.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+
+const OPEN: u8 = 1;
+const OPENED: u8 = 2;
+const DATA: u8 = 3;
+const WINDOW_UPDATE: u8 = 4;
+const FIN: u8 = 5;
+const RST: u8 = 6;
+const PING: u8 = 7;
+const PONG: u8 = 8;
+
+/// Why an `OPEN` failed (carried in the `OPENED` reply).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenError {
+    General = 1,
+    Refused = 2,
+    Unreachable = 3,
+    Timeout = 4,
+    Unsupported = 5,
+    /// No live session to the server.
+    Disconnected = 6,
+}
+
+impl OpenError {
+    fn from_code(c: u8) -> Self {
+        match c {
+            2 => Self::Refused,
+            3 => Self::Unreachable,
+            4 => Self::Timeout,
+            5 => Self::Unsupported,
+            _ => Self::General,
+        }
+    }
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::General => "general failure",
+            Self::Refused => "connection refused",
+            Self::Unreachable => "host unreachable",
+            Self::Timeout => "timed out",
+            Self::Unsupported => "unsupported",
+            Self::Disconnected => "not connected to the veil server",
+        })
+    }
+}
+impl std::error::Error for OpenError {}
+
+/// Where a stream should be connected to, as the client asked for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Domain(String, u16),
+    Ip(std::net::IpAddr, u16),
+}
+
+impl Target {
+    fn encode(&self) -> Vec<u8> {
+        let mut v = Vec::new();
+        match self {
+            Target::Ip(std::net::IpAddr::V4(a), p) => {
+                v.push(1);
+                v.extend_from_slice(&a.octets());
+                v.extend_from_slice(&p.to_be_bytes());
+            }
+            Target::Ip(std::net::IpAddr::V6(a), p) => {
+                v.push(4);
+                v.extend_from_slice(&a.octets());
+                v.extend_from_slice(&p.to_be_bytes());
+            }
+            Target::Domain(d, p) => {
+                let d = d.as_bytes();
+                v.push(3);
+                v.push(d.len().min(255) as u8);
+                v.extend_from_slice(&d[..d.len().min(255)]);
+                v.extend_from_slice(&p.to_be_bytes());
+            }
+        }
+        v
+    }
+
+    fn decode(b: &[u8]) -> Option<Self> {
+        let (&atyp, rest) = b.split_first()?;
+        let port = |r: &[u8]| Some(u16::from_be_bytes(r.get(..2)?.try_into().ok()?));
+        match atyp {
+            1 => {
+                let ip: [u8; 4] = rest.get(..4)?.try_into().ok()?;
+                Some(Target::Ip(ip.into(), port(&rest[4..])?))
+            }
+            4 => {
+                let ip: [u8; 16] = rest.get(..16)?.try_into().ok()?;
+                Some(Target::Ip(ip.into(), port(&rest[16..])?))
+            }
+            3 => {
+                let len = *rest.first()? as usize;
+                let name = std::str::from_utf8(rest.get(1..1 + len)?).ok()?;
+                Some(Target::Domain(name.to_owned(), port(&rest[1 + len..])?))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Target::Domain(d, p) => write!(f, "{d}:{p}"),
+            Target::Ip(std::net::IpAddr::V6(a), p) => write!(f, "[{a}]:{p}"),
+            Target::Ip(a, p) => write!(f, "{a}:{p}"),
+        }
+    }
+}
+
+/// Live counters, shared with whatever shows them (the TUI).
+#[derive(Default)]
+pub struct Stats {
+    /// Payload bytes sent to / received from the peer.
+    pub tx_bytes: AtomicU64,
+    pub rx_bytes: AtomicU64,
+    pub streams: AtomicUsize,
+    /// Last measured round trip, microseconds (0 = none yet).
+    pub rtt_us: AtomicU64,
+    /// Total streams ever opened.
+    pub total_streams: AtomicU64,
+}
+
+struct StreamState {
+    /// Frames from the peer, to be written to the local end.
+    data_tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// Send credit: bytes we may still send before the peer's window is full.
+    credit: Arc<Semaphore>,
+    /// Bytes received but not yet written to the local end (window enforcement).
+    inflight: Arc<AtomicUsize>,
+    /// Pending `open()`, resolved by `OPENED`.
+    opened: Mutex<Option<oneshot::Sender<Result<(), OpenError>>>>,
+    /// Pump tasks still running (reader + writer); the last one unregisters.
+    pumps: AtomicU32,
+}
+
+struct Inner {
+    out: mpsc::Sender<Vec<u8>>,
+    streams: Mutex<HashMap<u32, Arc<StreamState>>>,
+    next_id: AtomicU32,
+    incoming: mpsc::UnboundedSender<Incoming>,
+    stats: Arc<Stats>,
+    started: Instant,
+}
+
+/// Handle used to open streams (client) and send frames. Cheap to clone.
+#[derive(Clone)]
+pub struct Mux {
+    inner: Arc<Inner>,
+}
+
+/// A stream the peer asked for. Dial the target, then `accept` or `reject`.
+pub struct Incoming {
+    pub target: Target,
+    id: u32,
+    mux: Mux,
+    data_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+impl Incoming {
+    /// Tell the peer the connection is up and get the local end to pump into.
+    pub async fn accept(self) -> DuplexStream {
+        let st = self.mux.state(self.id);
+        self.mux.send_frame(OPENED, self.id, &[0]).await;
+        match st {
+            Some(st) => self.mux.attach(self.id, st, self.data_rx),
+            None => duplex(1).0, // peer already reset: hand back a dead end
+        }
+    }
+
+    pub async fn reject(self, why: OpenError) {
+        self.mux.remove(self.id);
+        self.mux.send_frame(OPENED, self.id, &[why as u8]).await;
+    }
+}
+
+impl Mux {
+    /// Create a mux. `out` receives encoded frames for the link to send;
+    /// feed frames from the link to the returned `run` future via `inbound`.
+    pub fn new(
+        out: mpsc::Sender<Vec<u8>>,
+        stats: Arc<Stats>,
+    ) -> (Self, mpsc::UnboundedReceiver<Incoming>) {
+        let (incoming, incoming_rx) = mpsc::unbounded_channel();
+        let inner = Arc::new(Inner {
+            out,
+            streams: Mutex::new(HashMap::new()),
+            next_id: AtomicU32::new(1),
+            incoming,
+            stats,
+            started: Instant::now(),
+        });
+        (Mux { inner }, incoming_rx)
+    }
+
+    fn state(&self, id: u32) -> Option<Arc<StreamState>> {
+        self.inner.streams.lock().unwrap().get(&id).cloned()
+    }
+
+    fn remove(&self, id: u32) {
+        if let Some(st) = self.inner.streams.lock().unwrap().remove(&id) {
+            st.credit.close();
+            // Empty chunk = end of stream: lets the writer finish and shut the local end.
+            let _ = st.data_tx.send(Vec::new());
+            self.inner.stats.streams.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    async fn send_frame(&self, kind: u8, id: u32, payload: &[u8]) {
+        let mut f = Vec::with_capacity(5 + payload.len());
+        f.push(kind);
+        f.extend_from_slice(&id.to_be_bytes());
+        f.extend_from_slice(payload);
+        let _ = self.inner.out.send(f).await;
+    }
+
+    fn new_state(
+        &self,
+        id: u32,
+    ) -> Result<(Arc<StreamState>, mpsc::UnboundedReceiver<Vec<u8>>), OpenError> {
+        let (data_tx, data_rx) = mpsc::unbounded_channel();
+        let st = Arc::new(StreamState {
+            data_tx,
+            credit: Arc::new(Semaphore::new(WINDOW)),
+            inflight: Arc::new(AtomicUsize::new(0)),
+            opened: Mutex::new(None),
+            pumps: AtomicU32::new(2),
+        });
+        let mut map = self.inner.streams.lock().unwrap();
+        if map.len() >= MAX_STREAMS {
+            return Err(OpenError::General);
+        }
+        map.insert(id, st.clone());
+        self.inner.stats.streams.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .stats
+            .total_streams
+            .fetch_add(1, Ordering::Relaxed);
+        Ok((st, data_rx))
+    }
+
+    /// Ask the peer to connect to `target`. Resolves once it has (or hasn't).
+    pub async fn open(&self, target: &Target) -> Result<DuplexStream, OpenError> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let (st, data_rx) = self.new_state(id)?;
+        let (tx, rx) = oneshot::channel();
+        *st.opened.lock().unwrap() = Some(tx);
+        self.send_frame(OPEN, id, &target.encode()).await;
+        match tokio::time::timeout(OPEN_TIMEOUT, rx).await {
+            Ok(Ok(Ok(()))) => Ok(self.attach(id, st, data_rx)),
+            Ok(Ok(Err(e))) => {
+                self.remove(id);
+                Err(e)
+            }
+            Ok(Err(_)) => {
+                self.remove(id);
+                Err(OpenError::Disconnected)
+            }
+            Err(_) => {
+                self.remove(id);
+                self.send_frame(RST, id, &[]).await;
+                Err(OpenError::Timeout)
+            }
+        }
+    }
+
+    /// Wire a stream to a fresh in-memory pipe and return the application end.
+    fn attach(
+        &self,
+        id: u32,
+        st: Arc<StreamState>,
+        mut data_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    ) -> DuplexStream {
+        let (app, mux_end) = duplex(2 * CHUNK);
+        let (mut rd, mut wr) = tokio::io::split(mux_end);
+
+        // peer -> local: write received data, then return the credit.
+        let m = self.clone();
+        let stw = st.clone();
+        tokio::spawn(async move {
+            while let Some(chunk) = data_rx.recv().await {
+                let n = chunk.len();
+                if n == 0 {
+                    break; // FIN or reset
+                }
+                if wr.write_all(&chunk).await.is_err() {
+                    m.send_frame(RST, id, &[]).await;
+                    m.remove(id);
+                    break;
+                }
+                stw.inflight.fetch_sub(n, Ordering::Relaxed);
+                m.send_frame(WINDOW_UPDATE, id, &(n as u32).to_be_bytes())
+                    .await;
+            }
+            let _ = wr.shutdown().await;
+            m.pump_done(id, &stw);
+        });
+
+        // local -> peer: read, wait for credit, send.
+        let m = self.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; CHUNK];
+            loop {
+                let n = match rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                match st.credit.acquire_many(n as u32).await {
+                    Ok(p) => p.forget(),
+                    Err(_) => break, // stream reset
+                }
+                m.inner
+                    .stats
+                    .tx_bytes
+                    .fetch_add(n as u64, Ordering::Relaxed);
+                m.send_frame(DATA, id, &buf[..n]).await;
+            }
+            if !st.credit.is_closed() {
+                m.send_frame(FIN, id, &[]).await;
+            }
+            m.pump_done(id, &st);
+        });
+        app
+    }
+
+    fn pump_done(&self, id: u32, st: &StreamState) {
+        if st.pumps.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.remove(id);
+        }
+    }
+
+    /// Process frames from the link until it closes, the peer goes silent, or
+    /// a protocol error. Also sends keepalives. Resets every stream on exit.
+    pub async fn run(&self, mut inbound: mpsc::Receiver<Vec<u8>>) -> Result<(), BoxError> {
+        let mut tick = tokio::time::interval(KEEPALIVE);
+        let mut last_rx = Instant::now();
+        let res = loop {
+            tokio::select! {
+                frame = inbound.recv() => match frame {
+                    None => break Ok(()),
+                    Some(f) => {
+                        last_rx = Instant::now();
+                        self.on_frame(&f).await;
+                    }
+                },
+                _ = tick.tick() => {
+                    if last_rx.elapsed() > IDLE_TIMEOUT {
+                        break Err("peer timed out".into());
+                    }
+                    let now = self.inner.started.elapsed().as_micros() as u64;
+                    self.send_frame(PING, 0, &now.to_be_bytes()).await;
+                }
+            }
+        };
+        self.reset_all();
+        res
+    }
+
+    fn reset_all(&self) {
+        let mut map = self.inner.streams.lock().unwrap();
+        for (_, st) in map.drain() {
+            st.credit.close();
+            if let Some(tx) = st.opened.lock().unwrap().take() {
+                let _ = tx.send(Err(OpenError::Disconnected));
+            }
+        }
+        self.inner.stats.streams.store(0, Ordering::Relaxed);
+    }
+
+    async fn on_frame(&self, f: &[u8]) {
+        if f.len() < 5 {
+            return;
+        }
+        let kind = f[0];
+        let id = u32::from_be_bytes(f[1..5].try_into().unwrap());
+        let payload = &f[5..];
+        match kind {
+            OPEN => {
+                let Some(target) = Target::decode(payload) else {
+                    self.send_frame(OPENED, id, &[OpenError::Unsupported as u8])
+                        .await;
+                    return;
+                };
+                if self.state(id).is_some() {
+                    return; // duplicate id: ignore
+                }
+                match self.new_state(id) {
+                    Ok((_, data_rx)) => {
+                        let _ = self.inner.incoming.send(Incoming {
+                            target,
+                            id,
+                            mux: self.clone(),
+                            data_rx,
+                        });
+                    }
+                    Err(e) => self.send_frame(OPENED, id, &[e as u8]).await,
+                }
+            }
+            OPENED => {
+                if let Some(st) = self.state(id) {
+                    let res = match payload.first() {
+                        Some(0) => Ok(()),
+                        Some(&c) => Err(OpenError::from_code(c)),
+                        None => Err(OpenError::General),
+                    };
+                    if let Some(tx) = st.opened.lock().unwrap().take() {
+                        let _ = tx.send(res);
+                    }
+                }
+            }
+            DATA => {
+                let Some(st) = self.state(id) else { return };
+                let n = st.inflight.fetch_add(payload.len(), Ordering::Relaxed) + payload.len();
+                if n > WINDOW {
+                    // Peer ignored our window: reset it rather than buffer without bound.
+                    self.remove(id);
+                    self.send_frame(RST, id, &[]).await;
+                    return;
+                }
+                self.inner
+                    .stats
+                    .rx_bytes
+                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                let _ = st.data_tx.send(payload.to_vec());
+            }
+            WINDOW_UPDATE => {
+                if let (Some(st), Ok(b)) = (self.state(id), <[u8; 4]>::try_from(payload)) {
+                    st.credit.add_permits(u32::from_be_bytes(b) as usize);
+                }
+            }
+            FIN => {
+                // The writer drains what is queued, sees the empty chunk, then shuts
+                // down the local end. The stream stays registered for the other direction.
+                if let Some(st) = self.state(id) {
+                    let _ = st.data_tx.send(Vec::new());
+                }
+            }
+            RST => self.remove(id),
+            PING => self.send_frame(PONG, 0, payload).await,
+            PONG => {
+                if let Ok(b) = <[u8; 8]>::try_from(payload) {
+                    let sent = u64::from_be_bytes(b);
+                    let now = self.inner.started.elapsed().as_micros() as u64;
+                    self.inner
+                        .stats
+                        .rtt_us
+                        .store(now.saturating_sub(sent), Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        }
+    }
+}
