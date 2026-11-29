@@ -4,11 +4,15 @@
 
 use crate::{
     config::ClientConfig,
-    link,
+    link::{self, Link},
     mux::{Mux, OpenError, Stats},
-    socks, BoxError, AUTH_HEADER,
+    socks,
+    transport::{
+        select::{connect_hop, Memory},
+        Underlay,
+    },
+    BoxError,
 };
-use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -17,38 +21,56 @@ use std::{
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
+    task::JoinSet,
 };
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{client::IntoClientRequest, Message},
-    MaybeTlsStream, WebSocketStream,
-};
-use veil_proto::{key_from_hex, Handshake, Key, Keypair, Session};
+use veil_proto::Keypair;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Open the WebSocket and complete the Noise handshake.
-pub async fn dial(
-    url: &str,
-    token: &str,
-    me: &Keypair,
-    server_key: &Key,
-) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Session), BoxError> {
-    let mut req = url.into_client_request()?;
-    if !token.is_empty() {
-        req.headers_mut().insert(AUTH_HEADER, token.parse()?);
+/// An established route: one link per hop, each nested inside the previous one.
+struct Route {
+    /// Mux of the last hop (the exit): streams opened here leave from the exit.
+    mux: Mux,
+    done: JoinSet<Result<(), BoxError>>,
+    path: String,
+}
+
+/// Connect hop by hop. Hop 1 is dialled directly; every later hop is reached
+/// *through* the previous one and has its own end-to-end session, so a middle
+/// hop sees only ciphertext.
+async fn connect_route(
+    cfg: &ClientConfig,
+    keypair: &Keypair,
+    stats: &Arc<Stats>,
+    memory: &Memory,
+) -> Result<Route, BoxError> {
+    let mut underlay = Underlay::Direct;
+    let mut done = JoinSet::new();
+    let mut path = Vec::new();
+    let last = cfg.hops.len() - 1;
+    let mut mux = None;
+    for (i, hop) in cfg.hops.iter().enumerate() {
+        let c = connect_hop(hop, i, &underlay, keypair, memory).await?;
+        path.push(hop.endpoint[c.endpoint].label());
+        let hop_stats = if i == last {
+            stats.clone()
+        } else {
+            Arc::new(Stats::default())
+        };
+        let Link {
+            mux: m,
+            incoming: _,
+            done: d,
+        } = link::start(c.carrier, c.session, hop_stats);
+        done.spawn(async move { d.await.unwrap_or_else(|e| Err(e.to_string().into())) });
+        underlay = Underlay::Via(m.clone());
+        mux = Some(m);
     }
-    let (mut ws, _) = connect_async(req).await?;
-    let (hs, msg1) = Handshake::initiator(me, server_key)?;
-    ws.send(Message::Binary(msg1.into())).await?;
-    let msg2 = match ws.next().await {
-        Some(Ok(Message::Binary(b))) => b,
-        _ => return Err(
-            "server closed during handshake (wrong token, key not enrolled, or not a veil server)"
-                .into(),
-        ),
-    };
-    Ok((ws, hs.finish(&msg2)?))
+    Ok(Route {
+        mux: mux.expect("validated: at least one hop"),
+        done,
+        path: path.join(" -> "),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -147,7 +169,6 @@ pub async fn start(
     enabled: bool,
 ) -> Result<Handle, BoxError> {
     cfg.validate()?;
-    let server_key = key_from_hex(&cfg.server_key)?;
     let listener = TcpListener::bind(&cfg.listen).await?;
     let socks_addr = listener.local_addr()?;
     let stats = Arc::new(Stats::default());
@@ -162,7 +183,6 @@ pub async fn start(
     let sup = tokio::spawn(supervise(
         cfg,
         keypair,
-        server_key,
         stats.clone(),
         log.clone(),
         status_tx,
@@ -185,7 +205,6 @@ pub async fn start(
 async fn supervise(
     cfg: ClientConfig,
     keypair: Keypair,
-    server_key: Key,
     stats: Arc<Stats>,
     log: Arc<Log>,
     status: watch::Sender<Status>,
@@ -200,6 +219,7 @@ async fn supervise(
         });
     };
     let mut delay = Duration::from_secs(1);
+    let memory = Memory::default();
     loop {
         while !*enabled.borrow() {
             set(State::Off, None);
@@ -208,24 +228,32 @@ async fn supervise(
             }
         }
         set(State::Connecting, None);
-        log.push(format!("connecting to {}", cfg.url));
+        let hops = cfg.hops.len();
+        log.push(if hops == 1 {
+            "connecting".to_string()
+        } else {
+            format!("connecting through {hops} hops")
+        });
         let attempt = tokio::time::timeout(
             CONNECT_TIMEOUT,
-            dial(&cfg.url, &cfg.token, &keypair, &server_key),
+            connect_route(&cfg, &keypair, &stats, &memory),
         )
         .await;
         let err = match attempt {
-            Ok(Ok((ws, session))) => {
-                let l = link::start(ws, session, stats.clone());
-                let _ = mux_out.send(Some(l.mux.clone()));
+            Ok(Ok(mut route)) => {
+                let _ = mux_out.send(Some(route.mux.clone()));
                 set(State::Connected, None);
-                log.push("connected");
+                log.push(format!("connected via {}", route.path));
                 let connected_at = Instant::now();
-                let mut done = l.done;
                 let res = tokio::select! {
-                    r = &mut done => r.unwrap_or_else(|e| Err(e.to_string().into())),
-                    _ = enabled.wait_for(|on| !*on) => { done.abort(); Ok(()) }
+                    r = route.done.join_next() => match r {
+                        Some(Ok(r)) => r,
+                        Some(Err(e)) => Err(e.to_string().into()),
+                        None => Ok(()),
+                    },
+                    _ = enabled.wait_for(|on| !*on) => Ok(()),
                 };
+                route.done.abort_all();
                 let _ = mux_out.send(None);
                 if connected_at.elapsed() > Duration::from_secs(30) {
                     delay = Duration::from_secs(1);

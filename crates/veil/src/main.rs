@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use veil::{client, config, keys, server, BoxError};
 use veil_proto::{key_from_hex, to_hex};
 
@@ -19,9 +18,10 @@ const USAGE: &str = "veil: a VPN that hides in a WebSocket
 usage:
   veil [tui]                          interactive client (settings and status)
   veil client [--config F]            headless client: local SOCKS5 proxy over the tunnel
+  veil server --config server.toml    listeners, exits, enrolled clients (see docs/guide/server.md)
   veil server --key-file F [--listen 127.0.0.1:8080] [--token T]
               [--authorized <client-pubkey-hex>]... [--authorized-file F]
-              [--upstream-socks host:port]
+              [--upstream-socks host:port]   quick single-listener mode
   veil keygen --key-file F            create a key file and print the public key
 
 Client config: ~/.config/veil/client.toml (url, server_key, token, listen).";
@@ -38,35 +38,43 @@ async fn main() -> Result<(), BoxError> {
             println!("public key: {}", to_hex(&kp.public));
         }
         Some("server") => {
-            let keypair = keys::load_or_create(&key_file).await?;
-            let mut authorized: HashSet<_> = args_all(&args, "--authorized")
-                .iter()
-                .map(|s| key_from_hex(s))
-                .collect::<Result<_, _>>()?;
-            let authorized_file = arg(&args, "--authorized-file").map(std::path::PathBuf::from);
-            if let Some(f) = &authorized_file {
-                authorized.extend(server::parse_authorized(&std::fs::read_to_string(f)?)?);
+            let (cfg, listen) = if let Some(path) = arg(&args, "--config") {
+                server::ServerFile::parse(&std::fs::read_to_string(&path)?)?
+                    .into_config()
+                    .await?
+            } else {
+                // Flags-only mode: one listener, optional upstream SOCKS exit.
+                let keypair = keys::load_or_create(&key_file).await?;
+                let mut cfg = server::Config::new(keypair);
+                cfg.token = arg(&args, "--token").unwrap_or_default();
+                for k in args_all(&args, "--authorized") {
+                    cfg.authorized.insert(key_from_hex(&k)?, None);
+                }
+                if let Some(f) = arg(&args, "--authorized-file") {
+                    cfg.authorized
+                        .extend(server::parse_authorized(&std::fs::read_to_string(&f)?)?);
+                    cfg.authorized_file = Some(f.into());
+                }
+                if let Some(addr) = arg(&args, "--upstream-socks") {
+                    cfg.exits = veil::exit::Exits::only(veil::exit::Exit::Socks(addr));
+                }
+                let listen = vec![server::Listen {
+                    transport: server::ListenKind::Ws,
+                    addr: arg(&args, "--listen").unwrap_or_else(|| "127.0.0.1:8080".into()),
+                }];
+                (cfg, listen)
+            };
+            let mut listeners = Vec::new();
+            for l in &listen {
+                eprintln!("listening on {} ({:?})", l.addr, l.transport);
+                listeners.push((l.transport, server::bind(&l.addr).await?));
             }
-            let listen = arg(&args, "--listen").unwrap_or_else(|| "127.0.0.1:8080".into());
-            let listener = server::bind(&listen).await?;
             eprintln!(
-                "veil server on {listen}; public key {}; {} enrolled client(s)",
-                to_hex(&keypair.public),
-                authorized.len()
+                "veil server public key {}; {} enrolled client(s)",
+                to_hex(&cfg.keypair.public),
+                cfg.authorized.len()
             );
-            let token = arg(&args, "--token").unwrap_or_default();
-            let upstream_socks = arg(&args, "--upstream-socks");
-            server::serve(
-                listener,
-                server::Config {
-                    keypair,
-                    token,
-                    authorized,
-                    authorized_file,
-                    upstream_socks,
-                },
-            )
-            .await?;
+            server::serve_all(listeners, cfg).await?;
         }
         Some("client") => {
             let path = arg(&args, "--config").map_or_else(config::config_path, Into::into);

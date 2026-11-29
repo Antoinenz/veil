@@ -1,17 +1,21 @@
-//! veil: a lightweight, self-hostable VPN that hides in a WebSocket.
+//! veil: a self-hostable VPN client and protocol that carries traffic over
+//! whichever transport is fastest or available, one of which (WebSocket) is
+//! built to look like ordinary web traffic.
 //!
 //! The client runs a local SOCKS5 proxy; each connection becomes a stream in a
-//! multiplexed, Noise-encrypted session carried over a WebSocket. The server
-//! listens on plain HTTP/WS (loopback), because TLS is terminated upstream by
-//! Cloudflare Tunnel (or a relay), and dials out for each stream.
+//! multiplexed, Noise-encrypted session carried over a transport. Routes can
+//! pass through several servers, and a server's exit can be a web host reached
+//! over SSH. See `docs/development/architecture.md`.
 
 pub mod client;
 pub mod config;
+pub mod exit;
 pub mod keys;
 pub mod link;
 pub mod mux;
 pub mod server;
 pub mod socks;
+pub mod transport;
 #[cfg(feature = "tui")]
 pub mod tui;
 

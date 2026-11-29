@@ -1,83 +1,213 @@
-//! Server: accepts WebSocket upgrades, authenticates, runs the Noise handshake,
-//! then dials out for each stream the client opens (directly, or through an
-//! upstream SOCKS5 proxy). Unauthenticated requests get a decoy response.
+//! Server: accepts connections on one or more transports, authenticates, runs
+//! the Noise handshake, then dials out for each stream the client opens through
+//! the exit chosen for that client. Unauthenticated requests get a decoy.
 //!
 //! The server only makes outbound connections for clients, so it works behind
 //! CGNAT when fronted by Cloudflare Tunnel (which dials out to Cloudflare).
 
 use crate::{
+    exit::{Exit, ExitSpec, Exits},
     link,
-    mux::{Incoming, OpenError, Stats, Target},
-    socks, BoxError, AUTH_HEADER,
+    mux::{Incoming, OpenError, Stats},
+    transport::{tcp, ws, Carrier},
+    BoxError, AUTH_HEADER,
 };
 use futures_util::{SinkExt, StreamExt};
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use serde::Deserialize;
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{
     accept_hdr_async,
     tungstenite::{
         handshake::server::{ErrorResponse, Request, Response},
         http::{self, StatusCode},
-        Message,
     },
 };
-use veil_proto::{Handshake, Key, Keypair};
+use veil_proto::{key_from_hex, Handshake, Key, Keypair};
 
-const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Enrolled clients: public key -> the exit it should use (None = default).
+pub type Authorized = HashMap<Key, Option<String>>;
 
+#[derive(Clone)]
 pub struct Config {
     pub keypair: Keypair,
-    /// Required `x-veil-auth` value; empty disables the check.
+    /// Required `x-veil-auth` value on WebSocket upgrades; empty disables the check.
     pub token: String,
-    /// Enrolled client public keys.
-    pub authorized: HashSet<Key>,
-    /// File of enrolled client public keys (hex, one per line, `#` comments),
-    /// re-read on every connection so enrolling a device needs no restart.
-    pub authorized_file: Option<std::path::PathBuf>,
-    /// Chain outbound connections through this SOCKS5 proxy (`host:port`).
-    pub upstream_socks: Option<String>,
+    pub authorized: Authorized,
+    /// File of enrolled clients, re-read on every connection so enrolling a
+    /// device needs no restart. Format: see [`parse_authorized`].
+    pub authorized_file: Option<PathBuf>,
+    pub exits: Exits,
 }
+
+impl Config {
+    pub fn new(keypair: Keypair) -> Self {
+        Self {
+            keypair,
+            token: String::new(),
+            authorized: HashMap::new(),
+            authorized_file: None,
+            exits: Exits::direct(),
+        }
+    }
+}
+
+/// Parse an authorized-clients file. One client per line:
+/// `<public-key-hex> [exit=<name>]  # comment`.
+pub fn parse_authorized(text: &str) -> Result<Authorized, BoxError> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let key = key_from_hex(parts.next().unwrap())?;
+        let mut exit = None;
+        for p in parts {
+            match p.strip_prefix("exit=") {
+                Some(n) => exit = Some(n.to_owned()),
+                None => return Err(format!("unknown option {p:?} in authorized file").into()),
+            }
+        }
+        out.insert(key, exit);
+    }
+    Ok(out)
+}
+
+/// A client's entry, if enrolled (`Some(exit preference)`).
+async fn authorize(cfg: &Config, key: &Key) -> Option<Option<String>> {
+    if let Some(e) = cfg.authorized.get(key) {
+        return Some(e.clone());
+    }
+    let text = tokio::fs::read_to_string(cfg.authorized_file.as_ref()?)
+        .await
+        .ok()?;
+    parse_authorized(&text).ok()?.get(key).cloned()
+}
+
+// ---- server config file ----------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ListenKind {
+    Ws,
+    Tcp,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Listen {
+    pub transport: ListenKind,
+    pub addr: String,
+}
+
+/// `server.toml`. See `docs/guide/server.md`.
+#[derive(Debug, Deserialize)]
+pub struct ServerFile {
+    #[serde(default = "default_key_file")]
+    pub key_file: String,
+    #[serde(default)]
+    pub token: String,
+    pub authorized_file: Option<String>,
+    pub default_exit: Option<String>,
+    #[serde(default)]
+    pub listen: Vec<Listen>,
+    #[serde(default)]
+    pub exit: HashMap<String, ExitSpec>,
+}
+
+fn default_key_file() -> String {
+    "veil.key".into()
+}
+
+impl ServerFile {
+    pub fn parse(text: &str) -> Result<Self, BoxError> {
+        Ok(toml::from_str(text)?)
+    }
+
+    /// Build the runtime config. Must run inside the tokio runtime (ssh exits spawn tasks).
+    pub async fn into_config(self) -> Result<(Config, Vec<Listen>), BoxError> {
+        let keypair = crate::keys::load_or_create(&self.key_file).await?;
+        let exits = Exits::build(&self.exit, self.default_exit.as_deref())?;
+        let mut cfg = Config::new(keypair);
+        cfg.token = self.token;
+        cfg.exits = exits.clone();
+        if let Some(f) = self.authorized_file {
+            cfg.authorized = parse_authorized(&std::fs::read_to_string(&f)?)?;
+            for (k, e) in &cfg.authorized {
+                if let Some(e) = e.as_deref().filter(|e| !exits.has(e)) {
+                    return Err(format!(
+                        "client {} uses undefined exit {e:?}",
+                        veil_proto::to_hex(k)
+                    )
+                    .into());
+                }
+            }
+            cfg.authorized_file = Some(PathBuf::from(f));
+        }
+        let listen = if self.listen.is_empty() {
+            vec![Listen {
+                transport: ListenKind::Ws,
+                addr: "127.0.0.1:8080".into(),
+            }]
+        } else {
+            self.listen
+        };
+        Ok((cfg, listen))
+    }
+}
+
+// ---- listeners -------------------------------------------------------------
 
 pub async fn bind(addr: &str) -> std::io::Result<TcpListener> {
     TcpListener::bind(addr).await
 }
 
+/// Serve the WebSocket transport.
 pub async fn serve(listener: TcpListener, cfg: Config) -> Result<(), BoxError> {
     let cfg = Arc::new(cfg);
     loop {
         let (stream, _) = listener.accept().await?;
         let cfg = cfg.clone();
         tokio::spawn(async move {
-            let _ = handle(stream, cfg).await;
+            let _ = handle_ws(stream, cfg).await;
         });
     }
 }
 
-/// Parse an authorized-keys file: one hex key per line, `#` starts a comment.
-pub fn parse_authorized(text: &str) -> Result<HashSet<Key>, BoxError> {
-    let mut keys = HashSet::new();
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if !line.is_empty() {
-            keys.insert(veil_proto::key_from_hex(line)?);
-        }
+/// Serve the raw TCP transport.
+pub async fn serve_tcp(listener: TcpListener, cfg: Config) -> Result<(), BoxError> {
+    let cfg = Arc::new(cfg);
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            let _ = session(tcp::carrier(stream), cfg).await;
+        });
     }
-    Ok(keys)
 }
 
-async fn is_authorized(cfg: &Config, key: &Key) -> bool {
-    if cfg.authorized.contains(key) {
-        return true;
+/// Serve every listener until one fails.
+pub async fn serve_all(
+    listeners: Vec<(ListenKind, TcpListener)>,
+    cfg: Config,
+) -> Result<(), BoxError> {
+    let mut set = tokio::task::JoinSet::new();
+    for (kind, l) in listeners {
+        let cfg = cfg.clone();
+        match kind {
+            ListenKind::Ws => set.spawn(serve(l, cfg)),
+            ListenKind::Tcp => set.spawn(serve_tcp(l, cfg)),
+        };
     }
-    match &cfg.authorized_file {
-        Some(f) => tokio::fs::read_to_string(f)
-            .await
-            .ok()
-            .and_then(|t| parse_authorized(&t).ok())
-            .is_some_and(|k| k.contains(key)),
-        None => false,
+    match set.join_next().await {
+        Some(r) => r?,
+        None => Ok(()),
     }
 }
+
+// ---- WebSocket front door --------------------------------------------------
 
 fn decoy() -> ErrorResponse {
     http::Response::builder()
@@ -128,7 +258,7 @@ async fn send_decoy(mut stream: TcpStream) {
     let _ = stream.shutdown().await;
 }
 
-async fn handle(stream: TcpStream, cfg: Arc<Config>) -> Result<(), BoxError> {
+async fn handle_ws(stream: TcpStream, cfg: Arc<Config>) -> Result<(), BoxError> {
     stream.set_nodelay(true)?;
     if !is_upgrade(&stream).await {
         send_decoy(stream).await;
@@ -148,39 +278,29 @@ async fn handle(stream: TcpStream, cfg: Arc<Config>) -> Result<(), BoxError> {
             Err(decoy())
         }
     };
-    let mut ws = accept_hdr_async(stream, gate).await?;
+    let ws = accept_hdr_async(stream, gate).await?;
+    session(ws::carrier(ws), cfg).await
+}
 
-    let msg1 = match ws.next().await {
-        Some(Ok(Message::Binary(b))) => b,
+// ---- one client session ----------------------------------------------------
+
+async fn session(mut carrier: Carrier, cfg: Arc<Config>) -> Result<(), BoxError> {
+    let msg1 = match tokio::time::timeout(Duration::from_secs(10), carrier.rx.next()).await {
+        Ok(Some(Ok(m))) => m,
         _ => return Ok(()),
     };
     let (session, msg2, client_key) = Handshake::respond(&cfg.keypair, &msg1)?;
-    if !is_authorized(&cfg, &client_key).await {
+    let Some(exit_pref) = authorize(&cfg, &client_key).await else {
         return Ok(()); // unknown device: drop silently
-    }
-    ws.send(Message::Binary(msg2.into())).await?;
+    };
+    carrier.tx.send(msg2).await?;
+    let exit = cfg.exits.pick(exit_pref.as_deref());
 
-    let mut link = link::start(ws, session, Arc::new(Stats::default()));
+    let mut link = link::start(carrier, session, Arc::new(Stats::default()));
     while let Some(req) = link.incoming.recv().await {
-        let upstream = cfg.upstream_socks.clone();
-        tokio::spawn(relay(req, upstream));
+        tokio::spawn(relay(req, exit.clone()));
     }
     Ok(())
-}
-
-async fn dial(target: &Target, upstream: Option<&str>) -> std::io::Result<TcpStream> {
-    let fut = async {
-        match upstream {
-            Some(proxy) => socks::connect_via(proxy, target).await,
-            None => match target {
-                Target::Domain(d, p) => TcpStream::connect((d.as_str(), *p)).await,
-                Target::Ip(ip, p) => TcpStream::connect((*ip, *p)).await,
-            },
-        }
-    };
-    tokio::time::timeout(DIAL_TIMEOUT, fut)
-        .await
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
 }
 
 fn classify(e: &std::io::Error) -> OpenError {
@@ -193,8 +313,8 @@ fn classify(e: &std::io::Error) -> OpenError {
     }
 }
 
-async fn relay(req: Incoming, upstream: Option<String>) {
-    match dial(&req.target, upstream.as_deref()).await {
+async fn relay(req: Incoming, exit: Arc<Exit>) {
+    match exit.dial(&req.target).await {
         Ok(mut tcp) => {
             let _ = tcp.set_nodelay(true);
             let mut local = req.accept().await;

@@ -116,12 +116,8 @@ impl App {
     }
 
     fn open_settings(&mut self) {
-        let vals = [
-            self.cfg.url.clone(),
-            self.cfg.server_key.clone(),
-            self.cfg.token.clone(),
-            self.cfg.listen.clone(),
-        ];
+        let (url, key, token) = self.cfg.primary();
+        let vals = [url, key, token, self.cfg.listen.clone()];
         self.screen = Screen::Settings {
             sel: 0,
             editing: false,
@@ -170,12 +166,18 @@ impl App {
                     KeyCode::Enter | KeyCode::Char('e') => *editing = true,
                     KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::Main,
                     KeyCode::Char('w') | KeyCode::Char('s') => {
-                        let new = ClientConfig {
-                            url: vals[0].trim().to_owned(),
-                            server_key: vals[1].trim().to_owned(),
-                            token: vals[2].trim().to_owned(),
-                            listen: vals[3].trim().to_owned(),
-                        };
+                        if !self.cfg.hops.is_empty() && !self.cfg.is_simple() {
+                            *note = Some(
+                                "several hops/endpoints: edit client.toml to change them".into(),
+                            );
+                            return;
+                        }
+                        let new = ClientConfig::simple(
+                            vals[0].trim(),
+                            vals[1].trim(),
+                            vals[2].trim(),
+                            vals[3].trim(),
+                        );
                         match new.validate().and_then(|_| {
                             new.save(&config::config_path()).map_err(|e| e.to_string())
                         }) {
@@ -259,12 +261,22 @@ impl App {
                 Span::raw(v),
             ])
         };
+        let route: Vec<String> = self
+            .cfg
+            .hops
+            .iter()
+            .map(|h| match h.endpoint.as_slice() {
+                [e] => e.label(),
+                [e, rest @ ..] => format!("{} (+{} alt)", e.label(), rest.len()),
+                [] => "-".into(),
+            })
+            .collect();
         lines.push(kv(
-            "server",
-            if self.cfg.url.is_empty() {
+            if route.len() > 1 { "route" } else { "server" },
+            if route.is_empty() {
                 "-".into()
             } else {
-                self.cfg.url.clone()
+                route.join(" -> ")
             },
         ));
         match &self.handle {
