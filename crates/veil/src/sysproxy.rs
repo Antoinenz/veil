@@ -55,6 +55,16 @@ mod imp {
         }
         Ok(done)
     }
+
+    /// The SOCKS proxy macOS is actually using right now (`scutil --proxy`
+    /// shows the settings of the network in use).
+    pub fn status() -> Result<Option<String>, String> {
+        let out = Command::new("scutil")
+            .arg("--proxy")
+            .output()
+            .map_err(|e| format!("scutil: {e}"))?;
+        Ok(super::parse_scutil(&String::from_utf8_lossy(&out.stdout)))
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -62,10 +72,49 @@ mod imp {
     pub fn set(_on: bool, _host: &str, _port: u16) -> Result<Vec<String>, String> {
         Err("the system proxy switch only works on macOS so far; point your apps at the SOCKS5 address instead".into())
     }
+    pub fn status() -> Result<Option<String>, String> {
+        Err("macOS only".into())
+    }
+}
+
+/// `host:port` of the enabled SOCKS proxy in `scutil --proxy` output, if any.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_scutil(text: &str) -> Option<String> {
+    let get = |key: &str| {
+        text.lines().find_map(|l| {
+            let (k, v) = l.split_once(" : ")?;
+            (k.trim() == key).then(|| v.trim().to_owned())
+        })
+    };
+    if get("SOCKSEnable").as_deref() != Some("1") {
+        return None;
+    }
+    Some(format!(
+        "{}:{}",
+        get("SOCKSProxy").unwrap_or_default(),
+        get("SOCKSPort").unwrap_or_default()
+    ))
+}
+
+/// The SOCKS proxy the system is using right now, as `host:port` (`None`: off).
+/// Errors on systems where veil cannot read it.
+pub fn status() -> Result<Option<String>, String> {
+    imp::status()
 }
 
 /// Turn the system SOCKS proxy on (pointing at `host:port`) or off. Returns the
 /// network services that were changed.
 pub fn set(on: bool, host: &str, port: u16) -> Result<Vec<String>, String> {
     imp::set(on, host, port)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_scutil_output() {
+        let on = "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n  }\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : 127.0.0.1\n}\n";
+        assert_eq!(super::parse_scutil(on).as_deref(), Some("127.0.0.1:1080"));
+        let off = "<dictionary> {\n  HTTPEnable : 0\n  SOCKSEnable : 0\n}\n";
+        assert_eq!(super::parse_scutil(off), None);
+    }
 }

@@ -39,7 +39,8 @@ Using it (client):
   veil                         interactive client: connect, switch exit (e), system proxy (p)
   veil add <invite>            set up this device from an invite (also pasteable in the UI)
   veil client                  headless client: a local SOCKS5 proxy over the tunnel
-  veil sysproxy on|off         macOS: switch the system SOCKS proxy
+  veil sysproxy on|off|status  macOS: switch the system SOCKS proxy, or show it
+  veil logs [--all]            show the client's log (errors in full) and where it is
 
 Running a server:
   veil server init --domain vpn.example.com     first-time setup (keys, config, token)
@@ -81,7 +82,14 @@ async fn run() -> Result<(), BoxError> {
             let on = match args.get(1).map(String::as_str) {
                 Some("on") => true,
                 Some("off") => false,
-                _ => return Err("usage: veil sysproxy on|off [127.0.0.1:1080]".into()),
+                Some("status") => {
+                    match veil::sysproxy::status()? {
+                        Some(a) => println!("system SOCKS proxy is on: {a}"),
+                        None => println!("system SOCKS proxy is off"),
+                    }
+                    return Ok(());
+                }
+                _ => return Err("usage: veil sysproxy on|off|status [127.0.0.1:1080]".into()),
             };
             let addr = args
                 .get(2)
@@ -103,6 +111,25 @@ async fn run() -> Result<(), BoxError> {
             println!("public key: {}", to_hex(&kp.public));
         }
         Some("server") => server_cmd(&args).await?,
+        Some("logs") => {
+            let path = config::log_path();
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("no log at {} yet ({e})", path.display()))?;
+            let lines: Vec<&str> = text.lines().collect();
+            let from = if flag(&args, "--all") {
+                0
+            } else {
+                lines.len().saturating_sub(200)
+            };
+            for l in &lines[from..] {
+                println!("{l}");
+            }
+            eprintln!(
+                "\n(log file: {}; older: {}.1)",
+                path.display(),
+                path.display()
+            );
+        }
         Some("client") => {
             let path = arg(&args, "--config").map_or_else(config::config_path, Into::into);
             let cfg = config::ClientConfig::load(&path)?.ok_or_else(|| {
@@ -113,7 +140,7 @@ async fn run() -> Result<(), BoxError> {
             })?;
             let keypair = keys::load_or_create(&config::key_path().to_string_lossy()).await?;
             eprintln!("client public key: {}", to_hex(&keypair.public));
-            let log = client::Log::new(true);
+            let log = client::Log::with_file(true, config::log_path());
             let _handle = client::start(cfg, keypair, log, true).await?;
             tokio::signal::ctrl_c().await?;
         }
