@@ -32,7 +32,7 @@ Settings edits a single server (a WebSocket URL, plus a raw TCP address if the s
 
 A server can be reachable in more than one way: always WebSocket (the one that looks like web traffic and works through Cloudflare Tunnel), and raw TCP if its admin opened a port for it (faster, but it looks like nothing in particular). Newer servers tell the client every protocol they offer when it connects, and the client saves them to `client.toml`.
 
-**Auto** (the default) tries them all and keeps the first that works, preferring the one that worked last time. `t`, or the Protocol row in Settings, pins one instead; the choice is saved as `transport = "ws"` / `"tcp"` (`"auto"` or absent for Auto). The Overview shows the protocol actually in use.
+**Auto** (the default) tries them all and keeps the first that works, preferring the one that worked last time. `t`, or the Protocol row in Settings, pins one instead; the choice is saved as `transport = "ws"` / `"tcp"` (`"auto"` or absent for Auto). The Overview shows the protocol actually in use. A new device's first connection may still use WebSocket whatever the choice, because the invite code travels in the WebSocket handshake; the UI drops the spent code once connected.
 
 ## Local addresses
 

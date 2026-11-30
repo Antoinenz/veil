@@ -444,6 +444,16 @@ impl App {
         let connected = self.connected();
         if connected && !self.was_connected {
             self.check_ip();
+            // The invite code is spent once connected: drop it, so a protocol
+            // choice (raw TCP cannot carry the code) applies from now on.
+            if self.cfg.hops.iter().any(|h| h.enroll.is_some()) {
+                for h in &mut self.cfg.hops {
+                    h.enroll = None;
+                }
+                if let Err(e) = self.cfg.save(&config::config_path()) {
+                    self.log(format!("cannot save: {e}"));
+                }
+            }
         }
         self.was_connected = connected;
         // Learn the server's other protocols (newer servers announce them).

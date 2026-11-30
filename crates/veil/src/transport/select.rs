@@ -106,6 +106,9 @@ pub async fn connect_hop_with(
     only: Option<TransportKind>,
 ) -> Result<Connected, BoxError> {
     let server_key = key_from_hex(&hop.key)?;
+    // Enrolling sends the invite code in the WebSocket upgrade, so until the device
+    // is enrolled a protocol choice cannot shut WebSocket out.
+    let only = only.filter(|_| hop.enroll.is_none());
     let mut order: Vec<usize> = (0..hop.endpoint.len())
         .filter(|i| only.is_none_or(|k| hop.endpoint[*i].transport == k))
         .collect();
