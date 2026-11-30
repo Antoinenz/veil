@@ -105,7 +105,12 @@ pub async fn reply(s: &mut TcpStream, code: u8) -> std::io::Result<()> {
 
 /// Connect to `target` through an upstream SOCKS5 proxy.
 pub async fn connect_via(proxy: &str, target: &Target) -> std::io::Result<TcpStream> {
-    let mut s = TcpStream::connect(proxy).await?;
+    let mut s = TcpStream::connect(proxy).await.map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("cannot reach the exit's SOCKS proxy {proxy}: {e}"),
+        )
+    })?;
     s.set_nodelay(true)?;
     s.write_all(&[5, 1, 0]).await?;
     let mut sel = [0u8; 2];
@@ -146,14 +151,28 @@ pub async fn connect_via(proxy: &str, target: &Target) -> std::io::Result<TcpStr
     };
     let mut sink = vec![0u8; skip];
     s.read_exact(&mut sink).await?;
+    use std::io::{Error, ErrorKind};
+    let err = |kind: ErrorKind, what: &str| {
+        Err(Error::new(
+            kind,
+            format!("the exit's SOCKS proxy could not connect to {target}: {what}"),
+        ))
+    };
     match rep[1] {
         REP_OK => Ok(s),
-        REP_REFUSED => Err(std::io::ErrorKind::ConnectionRefused.into()),
-        REP_NET_UNREACHABLE | REP_HOST_UNREACHABLE => Err(std::io::Error::new(
-            std::io::ErrorKind::HostUnreachable,
-            "unreachable",
-        )),
-        REP_TTL_EXPIRED => Err(std::io::ErrorKind::TimedOut.into()),
-        c => Err(bad(&format!("upstream proxy error {c}"))),
+        REP_REFUSED => err(ErrorKind::ConnectionRefused, "connection refused"),
+        REP_NET_UNREACHABLE => err(ErrorKind::NetworkUnreachable, "network unreachable"),
+        REP_HOST_UNREACHABLE => err(
+            ErrorKind::HostUnreachable,
+            "host unreachable (the name may not exist there)",
+        ),
+        REP_TTL_EXPIRED => err(ErrorKind::TimedOut, "timed out"),
+        REP_NOT_ALLOWED => err(ErrorKind::PermissionDenied, "not allowed by the proxy"),
+        // OpenSSH's -D answers 1 for every failure, name lookups included.
+        REP_GENERAL => err(
+            ErrorKind::Other,
+            "it failed (the name may not resolve from there, or the site is down)",
+        ),
+        c => err(ErrorKind::Other, &format!("error code {c}")),
     }
 }

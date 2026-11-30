@@ -59,6 +59,11 @@ pub struct Config {
     pub revoke_check: Duration,
     /// Serialises edits to the authorized and invites files.
     pub(crate) edit_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Shown to clients.
+    pub name: String,
+    /// The public ways to reach this server, told to clients so they can switch
+    /// protocol (from `public_url` and `public_tcp`).
+    pub endpoints: Vec<crate::config::Endpoint>,
 }
 
 impl Config {
@@ -72,6 +77,8 @@ impl Config {
             exits: Exits::direct(),
             revoke_check: Duration::from_secs(15),
             edit_lock: Arc::new(tokio::sync::Mutex::new(())),
+            name: String::new(),
+            endpoints: Vec::new(),
         }
     }
 }
@@ -171,6 +178,10 @@ pub struct ServerFile {
     /// What invites tell new devices to connect to, e.g. `wss://vpn.example.com/`.
     #[serde(default)]
     pub public_url: Option<String>,
+    /// Optional public `host:port` of a `tcp` listener. Clients learn it and can
+    /// switch to raw TCP (faster, but it does not look like web traffic).
+    #[serde(default)]
+    pub public_tcp: Option<String>,
     #[serde(default = "default_key_file")]
     pub key_file: String,
     #[serde(default)]
@@ -204,6 +215,18 @@ impl ServerFile {
         Ok(f)
     }
 
+    /// `public_url` and `public_tcp` as client endpoints.
+    pub fn public_endpoints(&self) -> Vec<crate::config::Endpoint> {
+        let mut v = Vec::new();
+        if let Some(u) = self.public_url.as_deref().filter(|u| !u.is_empty()) {
+            v.push(crate::config::Endpoint::ws(u));
+        }
+        if let Some(a) = self.public_tcp.as_deref().filter(|a| !a.is_empty()) {
+            v.push(crate::config::Endpoint::tcp(a));
+        }
+        v
+    }
+
     pub fn resolve(&self, p: &str) -> PathBuf {
         let p = Path::new(p);
         if p.is_absolute() {
@@ -221,6 +244,8 @@ impl ServerFile {
         let mut cfg = Config::new(keypair);
         cfg.token = self.token.clone();
         cfg.exits = exits.clone();
+        cfg.name = self.name.clone();
+        cfg.endpoints = self.public_endpoints();
         if let Some(f) = &self.authorized_file {
             let path = self.resolve(f);
             // A missing file is fine: nobody is enrolled yet.
@@ -555,6 +580,13 @@ async fn session(
 
     let mut link = link::start(carrier, session, Arc::new(Stats::default()));
     link.mux.announce_exits(&names).await;
+    link.mux
+        .announce_info(&crate::mux::ServerInfo {
+            name: cfg.name.clone(),
+            exits: cfg.exits.info_for(&names),
+            endpoints: cfg.endpoints.clone(),
+        })
+        .await;
     // End the session soon after the device is revoked.
     let revoked = {
         let (cfg, key) = (cfg.clone(), client_key);
@@ -578,7 +610,12 @@ async fn session(
                     tokio::spawn(relay(req, exit));
                 }
                 None => {
-                    tokio::spawn(async move { req.reject(OpenError::Forbidden).await });
+                    let why = match &req.exit {
+                        Some(n) if cfg.exits.has(n) => format!("this device may not use exit {n}"),
+                        Some(n) => format!("the server has no exit named {n}"),
+                        None => "no exit available".into(),
+                    };
+                    tokio::spawn(async move { req.reject(OpenError::Forbidden, &why).await });
                 }
             }
         }
@@ -610,6 +647,27 @@ async fn relay(req: Incoming, exit: Arc<Exit>) {
             let mut local = req.accept().await;
             let _ = tokio::io::copy_bidirectional(&mut local, &mut upstream).await;
         }
-        Err(e) => req.reject(classify(&e)).await,
+        Err(e) => {
+            let why = explain(&e, &req.target);
+            req.reject(classify(&e), &why).await
+        }
+    }
+}
+
+/// A sentence for the client's log saying what went wrong at the exit.
+fn explain(e: &std::io::Error, target: &crate::mux::Target) -> String {
+    use std::io::ErrorKind::*;
+    let text = e.to_string();
+    if text.contains("lookup") || text.contains("resolve") || text.contains("nodename") {
+        return format!("{target} does not resolve from the exit (no such name there)");
+    }
+    if e.get_ref().is_some() {
+        return text; // already a full sentence (proxy and policy errors)
+    }
+    match e.kind() {
+        ConnectionRefused => format!("{target} refused the connection"),
+        TimedOut => format!("{target} did not answer (timed out)"),
+        HostUnreachable | NetworkUnreachable => format!("{target} is unreachable from the exit"),
+        _ => format!("{target}: {text}"),
     }
 }

@@ -43,6 +43,33 @@ const PING: u8 = 7;
 const PONG: u8 = 8;
 /// Server to client, stream 0: the exits this client may use (default first).
 const EXITS: u8 = 9;
+/// Server to client, stream 0: JSON [`ServerInfo`] (exit descriptions, other
+/// ways to reach the server). Older clients ignore it.
+const INFO: u8 = 10;
+
+/// What a server tells a client about itself after the handshake.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ServerInfo {
+    #[serde(default)]
+    pub name: String,
+    /// The exits this client may use, default first.
+    #[serde(default)]
+    pub exits: Vec<ExitInfo>,
+    /// Every way the server can be reached (WebSocket URL, raw TCP address...).
+    #[serde(default)]
+    pub endpoints: Vec<crate::config::Endpoint>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExitInfo {
+    pub name: String,
+    /// One line for people: "home internet", "rossi.nz web host"...
+    #[serde(default)]
+    pub about: String,
+    /// The exit reaches private LAN addresses (so LAN traffic should use it).
+    #[serde(default)]
+    pub lan: bool,
+}
 
 /// Why an `OPEN` failed (carried in the `OPENED` reply).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +113,30 @@ impl std::fmt::Display for OpenError {
     }
 }
 impl std::error::Error for OpenError {}
+
+/// A failed `open`: the reason code plus, from newer peers, what actually went
+/// wrong at the exit ("could not resolve akl-104", "proxy said: general failure").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenFail {
+    pub kind: OpenError,
+    pub detail: Option<String>,
+}
+
+impl From<OpenError> for OpenFail {
+    fn from(kind: OpenError) -> Self {
+        Self { kind, detail: None }
+    }
+}
+
+impl std::fmt::Display for OpenFail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.detail {
+            Some(d) if !d.is_empty() => f.write_str(d),
+            _ => self.kind.fmt(f),
+        }
+    }
+}
+impl std::error::Error for OpenFail {}
 
 /// Where a stream should be connected to, as the client asked for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,6 +219,8 @@ pub struct Stats {
     pub total_streams: AtomicU64,
     /// Exits the server offers this client, default first (set by the server's announcement).
     pub exits: Mutex<Vec<String>>,
+    /// The server's self-description (set by its `INFO` announcement; newer servers only).
+    pub info: Mutex<Option<ServerInfo>>,
 }
 
 struct StreamState {
@@ -178,7 +231,7 @@ struct StreamState {
     /// Bytes received but not yet written to the local end (window enforcement).
     inflight: Arc<AtomicUsize>,
     /// Pending `open()`, resolved by `OPENED`.
-    opened: Mutex<Option<oneshot::Sender<Result<(), OpenError>>>>,
+    opened: Mutex<Option<oneshot::Sender<Result<(), OpenFail>>>>,
     /// Pump tasks still running (reader + writer); the last one unregisters.
     pumps: AtomicU32,
 }
@@ -219,9 +272,17 @@ impl Incoming {
         }
     }
 
-    pub async fn reject(self, why: OpenError) {
+    /// Refuse the stream. `detail` (a short human reason) travels with the code.
+    pub async fn reject(self, why: OpenError, detail: &str) {
         self.mux.remove(self.id);
-        self.mux.send_frame(OPENED, self.id, &[why as u8]).await;
+        let mut p = vec![why as u8];
+        let d = detail.as_bytes();
+        let mut n = d.len().min(300);
+        while !detail.is_char_boundary(n) {
+            n -= 1;
+        }
+        p.extend_from_slice(&d[..n]);
+        self.mux.send_frame(OPENED, self.id, &p).await;
     }
 }
 
@@ -275,6 +336,14 @@ impl Mux {
         self.send_frame(EXITS, 0, &payload).await;
     }
 
+    pub async fn announce_info(&self, info: &ServerInfo) {
+        if let Ok(json) = serde_json::to_vec(info) {
+            if json.len() <= CHUNK {
+                self.send_frame(INFO, 0, &json).await;
+            }
+        }
+    }
+
     fn new_state(
         &self,
         id: u32,
@@ -305,7 +374,7 @@ impl Mux {
         &self,
         target: &Target,
         exit: Option<&str>,
-    ) -> Result<DuplexStream, OpenError> {
+    ) -> Result<DuplexStream, OpenFail> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (st, data_rx) = self.new_state(id)?;
         let (tx, rx) = oneshot::channel();
@@ -324,12 +393,15 @@ impl Mux {
             }
             Ok(Err(_)) => {
                 self.remove(id);
-                Err(OpenError::Disconnected)
+                Err(OpenError::Disconnected.into())
             }
             Err(_) => {
                 self.remove(id);
                 self.send_frame(RST, id, &[]).await;
-                Err(OpenError::Timeout)
+                Err(OpenFail {
+                    kind: OpenError::Timeout,
+                    detail: Some("the exit did not answer within 20 s".into()),
+                })
             }
         }
     }
@@ -431,7 +503,7 @@ impl Mux {
         for (_, st) in map.drain() {
             st.credit.close();
             if let Some(tx) = st.opened.lock().unwrap().take() {
-                let _ = tx.send(Err(OpenError::Disconnected));
+                let _ = tx.send(Err(OpenError::Disconnected.into()));
             }
         }
         self.inner.stats.streams.store(0, Ordering::Relaxed);
@@ -474,10 +546,14 @@ impl Mux {
             }
             OPENED => {
                 if let Some(st) = self.state(id) {
-                    let res = match payload.first() {
-                        Some(0) => Ok(()),
-                        Some(&c) => Err(OpenError::from_code(c)),
-                        None => Err(OpenError::General),
+                    let res = match payload.split_first() {
+                        Some((0, _)) => Ok(()),
+                        Some((&c, detail)) => Err(OpenFail {
+                            kind: OpenError::from_code(c),
+                            detail: (!detail.is_empty())
+                                .then(|| String::from_utf8_lossy(detail).into_owned()),
+                        }),
+                        None => Err(OpenError::General.into()),
                     };
                     if let Some(tx) = st.opened.lock().unwrap().take() {
                         let _ = tx.send(res);
@@ -524,6 +600,11 @@ impl Mux {
                     rest = &tail[n as usize..];
                 }
                 *self.inner.stats.exits.lock().unwrap() = names;
+            }
+            INFO => {
+                if let Ok(info) = serde_json::from_slice::<ServerInfo>(payload) {
+                    *self.inner.stats.info.lock().unwrap() = Some(info);
+                }
             }
             PING => self.send_frame(PONG, 0, payload).await,
             PONG => {

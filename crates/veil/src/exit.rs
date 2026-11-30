@@ -154,6 +154,10 @@ pub struct ExitConfig {
     /// Let clients reach the exit machine's own loopback services. Dangerous.
     #[serde(default)]
     pub allow_loopback: bool,
+    /// One line shown to people choosing an exit ("rossi.nz web host"). A
+    /// description is made up from the kind if absent.
+    #[serde(default)]
+    pub about: Option<String>,
 }
 
 // ---- exits -----------------------------------------------------------------
@@ -168,6 +172,24 @@ enum Kind {
 pub struct Exit {
     kind: Kind,
     pub policy: Policy,
+    /// Shown to clients (see [`ExitConfig::about`]).
+    pub about: String,
+}
+
+/// A short description of an exit for people, from its kind.
+fn describe(spec: &ExitSpec, allow_lan: bool) -> String {
+    let host = |s: &str| {
+        let s = s.rsplit('@').next().unwrap_or(s);
+        let s = s.split("://").last().unwrap_or(s);
+        s.split(['/', ':']).next().unwrap_or(s).to_owned()
+    };
+    match spec {
+        ExitSpec::Direct if allow_lan => "the server's own connection, LAN reachable".into(),
+        ExitSpec::Direct => "the server's own internet connection".into(),
+        ExitSpec::Socks { .. } => "through a SOCKS proxy".into(),
+        ExitSpec::Ssh { destination, .. } => format!("through SSH to {}", host(destination)),
+        ExitSpec::Veil { url, .. } => format!("through another veil server, {}", host(url)),
+    }
 }
 
 fn denied() -> std::io::Error {
@@ -183,6 +205,7 @@ impl Exit {
         Self {
             kind: Kind::Direct,
             policy: Policy::permissive(),
+            about: "direct".into(),
         }
     }
 
@@ -191,6 +214,7 @@ impl Exit {
         Self {
             kind: Kind::Socks(addr.into()),
             policy: Policy::permissive(),
+            about: "through a SOCKS proxy".into(),
         }
     }
 
@@ -233,12 +257,22 @@ impl Exit {
                     }],
                     ca_file: ca_file.clone(),
                     exit: None,
+                    transport: None,
+                    local: Default::default(),
                 };
                 route.validate()?;
                 Kind::Veil(VeilExit::spawn(route, keypair.clone(), exit.clone()))
             }
         };
-        Ok(Self { kind, policy })
+        let about = cfg
+            .about
+            .clone()
+            .unwrap_or_else(|| describe(&cfg.spec, cfg.allow_lan));
+        Ok(Self {
+            kind,
+            policy,
+            about,
+        })
     }
 
     pub async fn dial(&self, target: &Target) -> std::io::Result<BoxedStream> {
@@ -325,6 +359,7 @@ impl Exits {
                 Arc::new(Exit {
                     kind: Kind::Direct,
                     policy: Policy::default(),
+                    about: "the server's own internet connection".into(),
                 }),
             ));
         }
@@ -368,6 +403,21 @@ impl Exits {
             None => self.names(),
             Some(list) => list.iter().filter(|n| self.has(n)).cloned().collect(),
         }
+    }
+
+    /// Descriptions of the named exits, in order, for the client's exit picker.
+    pub fn info_for(&self, names: &[String]) -> Vec<crate::mux::ExitInfo> {
+        names
+            .iter()
+            .filter_map(|n| {
+                let e = self.get(n)?;
+                Some(crate::mux::ExitInfo {
+                    name: n.clone(),
+                    about: e.about.clone(),
+                    lan: e.policy.allow_lan,
+                })
+            })
+            .collect()
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<Exit>> {
@@ -418,7 +468,7 @@ impl VeilExit {
             .await
             .map_err(|e| {
                 use std::io::ErrorKind::*;
-                let kind = match e {
+                let kind = match e.kind {
                     OpenError::Refused => ConnectionRefused,
                     OpenError::Timeout => TimedOut,
                     OpenError::Unreachable => HostUnreachable,
