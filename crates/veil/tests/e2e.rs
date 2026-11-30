@@ -12,7 +12,7 @@ use tokio::{
 };
 use veil::{
     client::{self, Log, State},
-    config::{ClientConfig, Endpoint, Hop},
+    config::{ClientConfig, Endpoint, Hop, LocalMode},
     exit::{Exit, ExitConfig, ExitSpec, Exits},
     mux::Target,
     server,
@@ -136,6 +136,8 @@ async fn start_client(rig: &Rig, token: &str) -> client::Handle {
         listen: "127.0.0.1:0".into(),
         ca_file: None,
         exit: None,
+        transport: None,
+        local: LocalMode::Tunnel, // the test servers live on loopback
         hops: vec![rig.hop(vec![Endpoint::ws(&rig.ws_url)], token)],
     };
     start_client_cfg(cfg, &rig.client_key).await
@@ -209,6 +211,8 @@ async fn raw_tcp_transport_works() {
         listen: "127.0.0.1:0".into(),
         ca_file: None,
         exit: None,
+        transport: None,
+        local: LocalMode::Tunnel, // the test servers live on loopback
         hops: vec![rig.hop(vec![Endpoint::tcp(&rig.tcp_addr)], "")],
     };
     let h = start_client_cfg(cfg, &rig.client_key).await;
@@ -284,6 +288,8 @@ async fn falls_back_to_a_working_endpoint() {
         listen: "127.0.0.1:0".into(),
         ca_file: None,
         exit: None,
+        transport: None,
+        local: LocalMode::Tunnel, // the test servers live on loopback
         hops: vec![hop],
     };
     let h = start_client_cfg(cfg, &rig.client_key).await;
@@ -306,6 +312,8 @@ async fn three_hops_each_see_only_the_next() {
         listen: "127.0.0.1:0".into(),
         ca_file: None,
         exit: None,
+        transport: None,
+        local: LocalMode::Tunnel, // the test servers live on loopback
         hops: vec![
             a.hop(vec![Endpoint::ws(&a.ws_url)], ""),
             b.hop(vec![Endpoint::tcp(&b.tcp_addr)], ""),
@@ -343,6 +351,7 @@ fn socks_exit(addr: SocketAddr) -> ExitConfig {
         },
         allow_lan: true,
         allow_loopback: true,
+        about: None,
     }
 }
 
@@ -351,6 +360,7 @@ fn direct_exit(allow_loopback: bool) -> ExitConfig {
         spec: ExitSpec::Direct,
         allow_lan: false,
         allow_loopback,
+        about: None,
     }
 }
 
@@ -385,6 +395,8 @@ async fn client_for(rig: &Rig, key: &Keypair) -> client::Handle {
         listen: "127.0.0.1:0".into(),
         ca_file: None,
         exit: None,
+        transport: None,
+        local: LocalMode::Tunnel, // the test servers live on loopback
         hops: vec![rig.hop(vec![Endpoint::ws(&rig.ws_url)], "")],
     };
     start_client_cfg(cfg, key).await
@@ -508,6 +520,41 @@ async fn direct_exits_keep_clients_off_the_servers_own_network() {
 }
 
 #[tokio::test]
+async fn local_destinations_go_direct_and_failures_carry_a_reason() {
+    let echo = echo_server().await; // on 127.0.0.1, which this server's exits refuse
+    let spy = spy_proxy().await;
+    let (rig, key) = two_exit_server(None, false, &spy).await;
+    let cfg = ClientConfig {
+        listen: "127.0.0.1:0".into(),
+        ca_file: None,
+        exit: None,
+        transport: None,
+        local: LocalMode::Direct,
+        hops: vec![rig.hop(vec![Endpoint::ws(&rig.ws_url)], "")],
+    };
+    let h = start_client_cfg(cfg, &key).await;
+    // Local: connected from this device, so the server's policy does not apply.
+    echo_roundtrip(&h, echo, b"straight here").await;
+    let conns = h.conns.snapshot();
+    assert!(
+        conns.iter().any(|c| c.local),
+        "recorded as local: {conns:?}"
+    );
+
+    // Through the tunnel, a refusal comes back with the server's explanation.
+    let (rig, key) = two_exit_server(None, false, &spy).await;
+    let h = client_for(&rig, &key).await;
+    let (_, code) = socks_connect(h.socks_addr, echo).await;
+    assert_eq!(code, 2);
+    let reason = h.conns.snapshot()[0].error.clone().unwrap_or_default();
+    assert!(reason.contains("not allowed"), "reason: {reason}");
+    // The server described its exits and endpoints.
+    let info = h.info().expect("server info");
+    assert_eq!(info.exits.len(), 2);
+    assert!(!info.exits[0].about.is_empty());
+}
+
+#[tokio::test]
 async fn one_time_invite_enrols_a_new_device() {
     let echo = echo_server().await;
     let dir = std::env::temp_dir().join(format!("veil-invite-{}", std::process::id()));
@@ -528,6 +575,8 @@ async fn one_time_invite_enrols_a_new_device() {
         listen: "127.0.0.1:0".into(),
         ca_file: None,
         exit: None,
+        transport: None,
+        local: LocalMode::Tunnel, // the test servers live on loopback
         hops: vec![hop],
     };
 
@@ -670,6 +719,7 @@ async fn an_exit_can_be_another_veil_server() {
                 },
                 allow_lan: true,
                 allow_loopback: true,
+                about: None,
             },
         )],
         "vps",
@@ -840,6 +890,8 @@ async fn wss_with_a_private_ca() {
         listen: "127.0.0.1:0".into(),
         ca_file: cert_path.to_str().map(String::from),
         exit: None,
+        transport: None,
+        local: LocalMode::Tunnel, // the test servers live on loopback
         hops: vec![Hop {
             key: server_pub,
             token: String::new(),
