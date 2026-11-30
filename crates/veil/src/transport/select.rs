@@ -92,9 +92,32 @@ pub async fn connect_hop(
     memory: &Memory,
     ca_file: Option<&str>,
 ) -> Result<Connected, BoxError> {
+    connect_hop_with(hop, hop_idx, underlay, me, memory, ca_file, None).await
+}
+
+/// [`connect_hop`], optionally limited to one protocol.
+pub async fn connect_hop_with(
+    hop: &Hop,
+    hop_idx: usize,
+    underlay: &Underlay,
+    me: &Keypair,
+    memory: &Memory,
+    ca_file: Option<&str>,
+    only: Option<TransportKind>,
+) -> Result<Connected, BoxError> {
     let server_key = key_from_hex(&hop.key)?;
-    let mut order: Vec<usize> = (0..hop.endpoint.len()).collect();
-    if let Some(p) = memory.preferred(hop_idx).filter(|p| *p < order.len()) {
+    let mut order: Vec<usize> = (0..hop.endpoint.len())
+        .filter(|i| only.is_none_or(|k| hop.endpoint[*i].transport == k))
+        .collect();
+    if order.is_empty() {
+        let k = only.map_or("any", TransportKind::name);
+        return Err(format!(
+            "hop {} has no {k} address; switch protocol back to Auto",
+            hop_idx + 1
+        )
+        .into());
+    }
+    if let Some(p) = memory.preferred(hop_idx).filter(|p| order.contains(p)) {
         order.retain(|i| *i != p);
         order.insert(0, p);
     }

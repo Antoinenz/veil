@@ -360,6 +360,14 @@ invites_file = "invites"         # pending one-time invites; `veil server invite
 transport = "ws"
 addr = "{listen}"
 
+# Optional second protocol: raw TCP is faster on open networks but does not look like
+# web traffic. Needs its own open port (not through Cloudflare Tunnel). Devices learn
+# about it and can switch with `t` in the UI.
+# [[listen]]
+# transport = "tcp"
+# addr = "0.0.0.0:8443"
+# public_tcp = "{domain}:8443"    # put this line at the top, next to public_url
+
 # ---- Exits: where traffic leaves from. One server, one domain, many exits; ----
 # ---- devices switch between them instantly (press `e` in the UI).           ----
 
@@ -467,6 +475,7 @@ pub async fn make_invite(
         token: file.token.clone(),
         enroll: rec.code.clone(),
         exit: exits.and_then(|e| e.into_iter().next()),
+        tcp: file.public_tcp.clone().filter(|t| !t.is_empty()),
     };
     Ok((inv, rec))
 }
@@ -489,6 +498,9 @@ pub async fn check(config: &Path) -> Result<bool, BoxError> {
     );
     for l in &listen {
         println!("listens     {} ({:?})", l.addr, l.transport);
+    }
+    for e in &cfg.endpoints {
+        println!("advertised  {}", e.label());
     }
     let devices = cfg
         .authorized_file
