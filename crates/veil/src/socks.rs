@@ -139,7 +139,15 @@ pub async fn connect_via(proxy: &str, target: &Target) -> std::io::Result<TcpStr
     }
     s.write_all(&req).await?;
     let mut rep = [0u8; 4];
-    s.read_exact(&mut rep).await?;
+    if let Err(e) = s.read_exact(&mut rep).await {
+        // Some proxies (ssh -D among them) just hang up when they cannot connect.
+        return Err(std::io::Error::new(
+            e.kind(),
+            format!(
+                "the exit's SOCKS proxy hung up instead of connecting to {target} (usually: the name does not resolve from there, or the site refused)"
+            ),
+        ));
+    }
     if rep[0] != 5 {
         return Err(bad("bad upstream reply"));
     }
